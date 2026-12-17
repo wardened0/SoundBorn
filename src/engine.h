@@ -25,6 +25,9 @@ class Engine : public QObject {
     FIELD(List, results)
     FIELD(List, trends)
     FIELD(List, wave)
+    FIELD(QString, waveState)
+    FIELD(List, sameFolder)
+    FIELD(bool, needsTaste)
     FIELD(List, relatedTrends)
     FIELD(List, similar)
     FIELD(QString, similarInfo)
@@ -56,6 +59,7 @@ class Engine : public QObject {
     FIELD(QString, trendInfo)
     FIELD(Map, current)
     FIELD(List, queue)
+    FIELD(List, playNext)
     FIELD(List, peaks)
     FIELD(int, index)
     FIELD(bool, playing)
@@ -92,6 +96,8 @@ class Engine : public QObject {
     Q_INVOKABLE void charts(QString genre);
     Q_INVOKABLE void recommend(bool force);
     Q_INVOKABLE void play(List items, int row);
+    Q_INVOKABLE void playWave(int row);
+    Q_INVOKABLE void dislike(Map track);
     Q_INVOKABLE void jump(int row);
     Q_INVOKABLE void enqueue(Map track, bool next);
     Q_INVOKABLE void toggle();
@@ -101,7 +107,10 @@ class Engine : public QObject {
     Q_INVOKABLE void recognize(QString mode, QString input);
     Q_INVOKABLE void cancel();
     void flush();
-    void record();
+    void record(QString signal);
+#ifdef SOUNDBORN_TESTS
+    bool verifyWaveQueue(const List &items);
+#endif
     void request(QString route, QUrlQuery params, Result callback, bool retry = true);
     void stream(Map track, Stream callback);
     QString dir;
@@ -127,6 +136,15 @@ class Engine : public QObject {
     QTimer saver, refresh, timeout;
     QSet<QString> dirty;
     List history;
+    List disliked;
+    QSet<QString> unavailable;
+    bool waveQueue = false;
+    int autoSkips = 0;
+    void selectTrack(int row);
+    void advance(int direction);
+    void finishListening(bool ended);
+    void skipUnavailable(QString message);
+    void settingsUpdated(QVariant previousPeriod, QVariant previousTaste);
     bool offline, started = false, retried = false;
     void change(QString key);
     void setupAudio();

@@ -6,6 +6,8 @@ namespace Music {
 QString normalize(QString value);
 QString identity(const Map &track);
 QStringList tags(const Map &track);
+QString artistKey(const Map &track);
+bool matches(const Map &source, const Map &candidate);
 void remember(QSet<QString> &seen, const List &tracks);
 
 struct Profile {

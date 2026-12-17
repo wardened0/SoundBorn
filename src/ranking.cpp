@@ -47,18 +47,30 @@ QStringList tags(const Map &t) {
     return result;
 }
 QString identity(const Map &t) {
-    static const QRegularExpression brackets(R"(\([^)]*\)|\[[^\]]*\]|\{[^}]*\})");
-    static const QRegularExpression credit(
-        R"(\s+(?:feat(?:uring)?|ft|remix|edit|reupload|slowed|sped up|official|prod|remaster(?:ed)?)\b.*$)");
-    static const QRegularExpression prefix(R"(^.+?\s+[-–—]\s+)");
+    static const QRegularExpression label(R"(\s+(?:official (?:audio|video)|preview|snippet)$)");
     QString title = str(t, "title");
     if (title.isEmpty())
         title = QFileInfo(str(t, "path")).completeBaseName();
-    title = plain(title.remove(brackets).remove(prefix)).remove(credit).trimmed();
+    const auto artist = artistKey(t);
+    const auto split = title.indexOf(QRegularExpression(R"(\s+[-–—]\s+)"));
+    if (split > 0 && !artist.isEmpty() && plain(title.left(split)) == artist)
+        title = title.mid(split + 2).trimmed();
+    title = plain(title).remove(label).trimmed();
+    return title.isEmpty() || artist.isEmpty() ? "id:" + str(t) : "pair:" + artist + ":" + title;
+}
+QString artistKey(const Map &t) {
     auto artist = plain(str(t, "artist"));
-    if (!artist.isEmpty() && title.startsWith(artist + " "))
-        title.remove(0, artist.size() + 1);
-    return title.isEmpty() ? "id:" + str(t) : "title:" + title;
+    return artist == "неизвестный артист" || artist == "unknown artist" ? QString{} : artist;
+}
+bool matches(const Map &source, const Map &candidate) {
+    const auto artist = artistKey(source);
+    if (!artist.isEmpty() && artist == artistKey(candidate))
+        return true;
+    const auto labels = tags(candidate);
+    for (const auto &tag : tags(source))
+        if (labels.contains(tag))
+            return true;
+    return false;
 }
 void remember(QSet<QString> &seen, const List &tracks) {
     for (const auto &v : tracks) {
@@ -77,9 +89,9 @@ void Profile::add(const Map &t, double weight) {
     if (weight <= 0)
         return;
     auto labels = tags(t);
-    if (!labels.isEmpty())
-        genres[labels.first()] += weight;
-    auto artist = plain(str(t, "artist"));
+    for (int i = 0; i < labels.size(); ++i)
+        genres[labels[i]] += weight / (1. + 2. * i);
+    auto artist = artistKey(t);
     if (!artist.isEmpty())
         artists[artist] += weight;
 }
@@ -93,32 +105,44 @@ Profile Profile::build(const List &history, const List &likes, int days, qint64 
             ++recent;
     if (recent < 5)
         days = 30;
-    QList<QPair<double, QString>> scores;
+    Q_UNUSED(seed);
+    QList<QPair<double, Map>> scores;
     for (const auto &v : history) {
         const auto entry = v.toMap();
         auto t = entry.value("track", v).toMap();
         double age = std::max(0., (now - entry.value("at").toLongLong()) / 86400.);
-        double w = age < days ? (1. + .14 * qBound(1, entry.value("count").toInt(), 12)) *
-                                    std::exp(-age / (days * .65))
-                              : 0.;
+        const auto lastComplete = entry.value("completed_at").toLongLong();
+        const double completeAge = std::max(0., (now - lastComplete) / 86400.);
+        const double completed = lastComplete && completeAge < days
+            ? (2.4 + .55 * qBound(0, entry.value("completed").toInt() - 1, 4))
+                * std::exp(-completeAge / (days * .65))
+            : 0.;
+        double w = std::max(completed, age < days && entry.value("signal") != "skip"
+            ? .22 * std::exp(-age / (days * .65)) : 0.);
         p.add(t, w);
         if (w && str(t, "path").isEmpty() && str(t).toLongLong() > 0)
-            scores.append({w, str(t)});
+            scores.append({w, t});
     }
-    const double likeWeight = std::min(.12, .48 / std::max(1, int(likes.size())));
     for (const auto &v : likes) {
         auto t = v.toMap();
+        const auto at = t.value("liked_at").toLongLong();
+        const double age = std::max(0., (now - at) / 86400.);
+        const double likeWeight = at ? 2. + 2. * std::exp(-age / 14.) : 2.;
         p.add(t, likeWeight);
-        if (scores.size() < 8 && str(t, "path").isEmpty() && str(t).toLongLong() > 0)
-            scores.append({.001, str(t)});
+        if (str(t, "path").isEmpty() && str(t).toLongLong() > 0)
+            scores.append({likeWeight, t});
     }
-    std::stable_sort(scores.begin(), scores.end(), [](auto a, auto b) { return a.first > b.first; });
-    for (auto s : scores)
-        if (p.seeds.size() < 8 && !p.seeds.contains(s.second))
-            p.seeds << s.second;
-    std::mt19937 rng(seed);
-    std::shuffle(p.seeds.begin(), p.seeds.end(), rng);
-    p.seeds = p.seeds.mid(0, 3);
+    std::stable_sort(scores.begin(), scores.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    QSet<QString> selectedArtists;
+    for (const auto &[weight, track] : scores) {
+        const auto artist = artistKey(track);
+        if (weight < .3 || selectedArtists.contains(artist) || p.seeds.contains(str(track)))
+            continue;
+        selectedArtists.insert(artist);
+        p.seeds << str(track);
+        if (p.seeds.size() == 3)
+            break;
+    }
     return p;
 }
 List Profile::rank(const List &candidates, const QHash<QString, double> &related, unsigned seed,
@@ -126,7 +150,6 @@ List Profile::rank(const List &candidates, const QHash<QString, double> &related
     struct Choice {
         Map track;
         double score;
-        int genre;
         QString artist;
     };
     auto seen = known;
@@ -134,59 +157,89 @@ List Profile::rank(const List &candidates, const QHash<QString, double> &related
     auto top = styles();
     QHash<QString, int> artistCounts;
     for (const auto &v : shown)
-        ++artistCounts[plain(str(v.toMap(), "artist"))];
+        ++artistCounts[artistKey(v.toMap())];
     QList<Choice> choices;
-    for (const auto &v : candidates) {
-        auto t = v.toMap();
-        if (str(t).isEmpty() || seen.contains("id:" + str(t)) || seen.contains(identity(t)))
+    QList<int> groups;
+    QHash<QString, int> keys;
+    auto root = [&groups](int i) {
+        while (groups[i] != i) {
+            groups[i] = groups[groups[i]];
+            i = groups[i];
+        }
+        return i;
+    };
+    for (int i = 0; i < candidates.size(); ++i) {
+        groups << i;
+        const auto track = candidates[i].toMap();
+        if (str(track).isEmpty())
             continue;
-        seen << "id:" + str(t) << identity(t);
-        const auto artist = plain(str(t, "artist"));
-        int group = -1;
+        for (const auto &key : {QString("id:") + str(track), identity(track)}) {
+            const auto prior = keys.constFind(key);
+            if (prior == keys.cend())
+                keys.insert(key, i);
+            else
+                groups[root(i)] = root(*prior);
+        }
+    }
+    struct Group {
+        Map track;
+        double affinity = 0;
+        bool seen = false;
+    };
+    QList<Group> matches(candidates.size());
+    for (int i = 0; i < candidates.size(); ++i) {
+        const auto track = candidates[i].toMap();
+        const auto id = str(track);
+        if (id.isEmpty())
+            continue;
+        auto &match = matches[root(i)];
+        const auto affinity = related.value(id);
+        const bool full = str(track, "policy") != "SNIP";
+        const bool previousFull = str(match.track, "policy") != "SNIP";
+        if (match.track.isEmpty() || (full && !previousFull) ||
+            (full == previousFull && affinity > related.value(str(match.track))))
+            match.track = track;
+        match.affinity = std::max(match.affinity, affinity);
+        match.seen |= seen.contains("id:" + id) || seen.contains(identity(track));
+    }
+    for (const auto &match : std::as_const(matches)) {
+        const auto &t = match.track;
+        if (t.isEmpty() || match.seen)
+            continue;
+        const auto artist = artistKey(t);
+        double similarity = 0;
         const auto labels = tags(t);
         for (int i = 0; i < top.size(); ++i)
-            if (labels.contains(top[i])) {
-                group = i;
-                break;
-            }
-        double score = 1. + related.value(str(t)) * 5. + (group >= 0 ? 2. : 0.) +
-                       std::min(.65, artists.value(artist) * .35) +
+            if (labels.contains(top[i]))
+                similarity += 2. / (1. + i);
+        double score = 1. + match.affinity * 5. + similarity +
+                       std::min(3., artists.value(artist) * .65) +
                        .045 * std::log1p(std::max(0., t.value("likes").toDouble()));
         if (str(t, "policy") == "SNIP")
             score *= .6;
-        choices.append({t, score, group, artist});
+        choices.append({t, score, artist});
     }
     std::stable_sort(choices.begin(), choices.end(),
                      [](const auto &a, const auto &b) { return a.score > b.score; });
     if (choices.size() > 120)
         choices.resize(120);
     std::mt19937 rng(seed);
-    if (shuffle) {
-        // Exponential races sample without replacement, proportional to score.
-        for (auto &c : choices)
-            c.score = std::log(std::max(1e-10, std::generate_canonical<double, 32>(rng))) / c.score;
-        std::sort(choices.begin(), choices.end(),
-                  [](const auto &a, const auto &b) { return a.score > b.score; });
-    }
     List out;
-    static constexpr int order[]{0, 1, 0, 2, 0, 1, 0, 2, 1, 0};
     while (!choices.isEmpty()) {
-        const int group = shuffle ? order[out.size() % 10] : -1;
-        int first = -1;
+        QList<int> eligible;
         for (int i = 0; i < choices.size(); ++i) {
             const auto &c = choices.at(i);
-            if (artistCounts.value(c.artist) >= 2)
-                continue;
-            if (first < 0)
-                first = i;
-            if (group < 0 || c.genre == group) {
-                first = i;
-                break;
+            if (c.artist.isEmpty() || artistCounts.value(c.artist) < 2) {
+                eligible << i;
+                if (eligible.size() == 8)
+                    break;
             }
         }
-        if (first < 0)
+        if (eligible.isEmpty())
             break;
-        auto c = choices.takeAt(first);
+        const bool discover = shuffle && (shown.size() + out.size()) % 10 == 9;
+        const int pick = discover ? std::uniform_int_distribution<int>(0, int(eligible.size()) - 1)(rng) : 0;
+        auto c = choices.takeAt(eligible[pick]);
         ++artistCounts[c.artist];
         out.append(c.track);
     }

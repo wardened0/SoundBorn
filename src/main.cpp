@@ -329,7 +329,7 @@ int main(int argc, char **argv) {
             extern bool verifyUpdate(Engine &);
             return verifyUpdate(engine)?0:79;
         }
-        if (page == 15) return verifyRank();
+        if (page == 15) return verifyRank(engine);
         if (page == 14) {
             if (engine.settings.value("scroll_speed").toInt() != 85) return 65;
             engine.setting("cards", true);

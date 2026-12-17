@@ -131,10 +131,16 @@ void Engine::setupAudio() {
             return;
         // Count actual playback across pauses. A seek never counts as listening.
         const int delta = ms - position;
-        if (playing && !started && delta > 0 && delta < 1500) {
+        if (playing && delta > 0 && delta < 1500) {
             listened += delta;
-            if (listened >= (duration > 0 ? qBound(500, duration / 2, 10000) : 10000))
-                record();
+            if (listened >= 1000 && autoSkips > 0) {
+                autoSkips = 0;
+                unavailable.clear();
+            }
+            if (!started && listened >= (duration > 0 ? qBound(500, duration / 2, 10000) : 10000)) {
+                started = true;
+                record("brief");
+            }
         }
         SET(position, ms);
         if (lastSeek >= 0 && ms > lastSeek + 180) {
@@ -148,16 +154,22 @@ void Engine::setupAudio() {
         seekWatch.stop();
         SET(loading, false);
         SET(playing, false);
-        if (repeat == 2)
-            jump(index);
+        finishListening(true);
+        unavailable.clear();
+        autoSkips = 5;
+        if (!playNext.isEmpty())
+            advance(1);
+        else if (repeat == 2)
+            selectTrack(index);
         else if (index + 1 < queue.size() || repeat == 1 || (shuffle && queue.size() > 1))
-            step(1);
+            advance(1);
         else {
             // Replay from the original beginning after a seek into an HLS playlist.
             ++sourceId;
             SET(wantPlay, false);
             playbackUrl.clear();
             SET(position, 0);
+            autoSkips = 0;
         }
     });
     connect(audio, &Playback::failed, this, [this](int id, const QString &msg) {
@@ -197,18 +209,74 @@ void Engine::playbackError(QString message) {
     SET(loading, false);
     SET(playing, false);
     SET(wantPlay, false);
+    skipUnavailable(message);
+}
+void Engine::skipUnavailable(QString message) {
+    started = false;
+    listened = 0;
+    QList<int> playable;
+    if (autoSkips > 0) {
+        unavailable.insert(str(current));
+        const int n = int(queue.size());
+        const int count = repeat == 1 || shuffle ? n - 1 : n - index - 1;
+        for (int step = 1; step <= count; ++step) {
+            const int row = (index + step) % n;
+            if (!unavailable.contains(str(queue[row].toMap())))
+                playable << row;
+        }
+    }
+    if (autoSkips > 0 && (!playNext.isEmpty() || !playable.isEmpty())) {
+        --autoSkips;
+        emit notice("Трек недоступен. Пропускаем…");
+        const int row = playable.isEmpty() ? -1 : playable[shuffle ? QRandomGenerator::global()->bounded(int(playable.size())) : 0];
+        const int token = playToken;
+        QTimer::singleShot(0, this, [this, token, row] {
+            if (token != playToken)
+                return;
+            if (!playNext.isEmpty())
+                advance(1);
+            else
+                selectTrack(row);
+        });
+        return;
+    }
+    autoSkips = 0;
+    unavailable.clear();
     emit notice(message.left(120));
+}
+void Engine::finishListening(bool ended) {
+    if (listened > 0 && ended && (duration <= 0 ||
+        listened >= (qint64(duration) * 8 / 10 - qMin(250, duration / 10))))
+        record("completed");
+    else if (listened > 0 && !started)
+        record("skip");
+    started = false;
+    listened = 0;
 }
 void Engine::play(List items, int row) {
     if (row < 0 || row >= items.size())
         return;
+    waveQueue = false;
+    SET(playNext, List{});
     queue = items;
     emit queueChanged();
     jump(row);
 }
+void Engine::playWave(int row) {
+    if (row < 0 || row >= wave.size())
+        return;
+    play(wave, row);
+    waveQueue = true;
+}
 void Engine::jump(int row) {
+    autoSkips = 0;
+    unavailable.clear();
+    selectTrack(row);
+}
+void Engine::selectTrack(int row) {
     if (row < 0 || row >= queue.size())
         return;
+    finishListening(false);
     SET(index, row);
     SET(current, queue[row].toMap());
     retried = false;
@@ -242,7 +310,7 @@ void Engine::startTrack(int resumeAt) {
             pendingSeek = -1;
             SET(loading, false);
             SET(wantPlay, false);
-            emit notice(err);
+            skipUnavailable(err);
             return;
         }
         playbackUrl = u;
@@ -264,13 +332,17 @@ void Engine::startTrack(int resumeAt) {
 void Engine::enqueue(Map t, bool next) {
     if (t.isEmpty())
         return;
-    queue.insert(next ? index + 1 : queue.size(), t);
+    if (next) {
+        playNext.prepend(t);
+        emit playNextChanged();
+    } else
+        queue.append(t);
     emit queueChanged();
     emit notice(next ? "Трек будет следующим" : "Добавлено в очередь");
 }
 void Engine::toggle() {
-    if (index < 0 && !queue.isEmpty()) {
-        jump(0);
+    if (index < 0 && (!queue.isEmpty() || !playNext.isEmpty())) {
+        step(1);
         return;
     }
     if (!audio || current.isEmpty())
@@ -291,6 +363,18 @@ void Engine::toggle() {
     }
 }
 void Engine::step(int direction) {
+    autoSkips = 0;
+    unavailable.clear();
+    advance(direction);
+}
+void Engine::advance(int direction) {
+    if (direction > 0 && !playNext.isEmpty()) {
+        queue.insert(index + 1, playNext.takeFirst());
+        emit playNextChanged();
+        emit queueChanged();
+        selectTrack(index + 1);
+        return;
+    }
     int n = int(queue.size());
     if (!n)
         return;
@@ -299,13 +383,13 @@ void Engine::step(int direction) {
         return;
     }
     if (index < 0) {
-        jump(direction < 0 ? n - 1 : 0);
+        selectTrack(direction < 0 ? n - 1 : 0);
         return;
     }
     int row = (index + n + direction) % n;
     if (direction > 0 && shuffle && n > 1)
         row = (index + 1 + QRandomGenerator::global()->bounded(n - 1)) % n;
-    jump(row);
+    selectTrack(row);
 }
 void Engine::cachePlaylist(QUrl u) {
     if (!u.path().endsWith(".m3u8") || manifests.contains(u) || manifestJobs.contains(u))

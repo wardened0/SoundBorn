@@ -48,13 +48,16 @@ List tracks(Map data) {
     if (data.contains("ready"))
         return data["ready"].toList();
     List out;
-    QSet<QString> ids;
+    QHash<QString, int> ids;
     for (const auto &item : data.value("collection").toList()) {
         auto raw = item.toMap().value("track", item).toMap();
-        if (str(raw).isEmpty() || ids.contains(str(raw)) || str(raw, "policy") == "BLOCK" ||
+        if (str(raw).isEmpty() || str(raw, "policy") == "BLOCK" ||
             !raw.value("streamable", true).toBool())
             continue;
-        ids.insert(str(raw));
+        const auto existing = ids.value(str(raw), -1);
+        if (existing >= 0 && (str(raw, "policy") == "SNIP" ||
+                              str(out[existing].toMap(), "policy") != "SNIP"))
+            continue;
         Map user = raw["user"].toMap();
         QString image = str(raw, "artwork_url");
         if (image.isEmpty())
@@ -73,7 +76,12 @@ List tracks(Map data) {
               {"likes", raw["likes_count"]},
               {"policy", raw["policy"]},
               {"waveform_url", raw["waveform_url"]}};
-        out.append(t);
+        if (existing >= 0)
+            out[existing] = t;
+        else {
+            ids.insert(str(raw), int(out.size()));
+            out.append(t);
+        }
     }
     return out;
 }
@@ -208,7 +216,7 @@ void Engine::request(QString route, QUrlQuery params, Result cb, bool retry) {
                     for (const auto &item : batch.first.value("collection").toList()) {
                         auto raw = item.toMap().value("track", item).toMap();
                         auto path = audioRoute(raw);
-                        if (!path.isEmpty())
+                        if (!path.isEmpty() && str(raw, "policy") != "SNIP")
                             batch.second.insert(str(raw), path);
                     }
                     batch.first = Map{{"ready", tracks(batch.first)}};
@@ -372,12 +380,14 @@ void Engine::charts(QString genre) {
 }
 struct WaveSession {
     Music::Profile profile;
+    QStringList searchArtists;
     QHash<QString, double> neighbors;
     List candidates, pool;
     QString key, label;
     unsigned seed = 0;
     int jobs = 0, page = 0;
     bool wantMore = false;
+    bool initialized = false;
     QString error;
 };
 
@@ -403,19 +413,28 @@ void Engine::recommend(bool force) {
         return;
     refresh.stop();
     const int token = ++waveToken;
+    session.reset();
+    SET(waveState, QString("loading"));
     const auto now = QDateTime::currentSecsSinceEpoch();
     const int days = settings.value("history_days").toInt();
     const QString file = dir + "/wave.json";
     const auto seed = QRandomGenerator::global()->generate();
     // Only the latest request may update the UI. Serialize cache operations to keep writes in order.
     waveIO.setMaxThreadCount(1);
-    auto task = QtConcurrent::run(&waveIO, [log = history, favorites = likes, days, now, file, seed] {
+    auto task = QtConcurrent::run(&waveIO, [log = history, favorites = likes, hidden = disliked,
+                                         taste = settings.value("taste_genres").toStringList(), days, now, file, seed] {
         auto p = std::make_shared<WaveSession>();
         p->seed = seed;
         p->profile = Music::Profile::build(log, favorites, days, now, seed);
+        for (const auto &label : taste.mid(0, 3)) {
+            const auto genre = Music::normalize(label);
+            if (!genre.isEmpty())
+                p->profile.genres[genre] += 3.;
+        }
+        Music::remember(p->profile.known, hidden);
         p->key = QString::fromLatin1(
             QCryptographicHash::hash(
-                QJsonDocument::fromVariant(List{log, favorites, days}).toJson(QJsonDocument::Compact),
+                QJsonDocument::fromVariant(List{2, log, favorites, days, hidden, taste}).toJson(QJsonDocument::Compact),
                 QCryptographicHash::Sha256)
                 .toHex());
         QFile f(file);
@@ -430,10 +449,27 @@ void Engine::recommend(bool force) {
         auto p = result.first;
         const Map &cache = result.second;
         SET(genres, p->profile.styles());
+        SET(needsTaste, genres.isEmpty() && p->profile.seeds.isEmpty() && p->profile.artists.isEmpty());
         p->label = genres.isEmpty() ? QString("В вашем стиле") : "В вашем стиле  ·  " + genres.join("  /  ");
+        if (genres.isEmpty()) {
+            auto artists = p->profile.artists.keys();
+            std::stable_sort(artists.begin(), artists.end(), [p](const auto &a, const auto &b) {
+                return p->profile.artists.value(a) > p->profile.artists.value(b);
+            });
+            p->searchArtists = artists.mid(0, 2);
+        }
         if (wave.isEmpty()) {
-            SET(wave, cache.value("rows").toList());
-            SET(relatedTrends, cache.value("related").toList());
+            QSet<QString> hidden;
+            Music::remember(hidden, disliked);
+            const auto visibleRows = [&hidden](List rows) {
+                rows.removeIf([&hidden](const QVariant &entry) {
+                    const auto track = entry.toMap();
+                    return hidden.contains("id:" + str(track)) || hidden.contains(Music::identity(track));
+                });
+                return rows;
+            };
+            SET(wave, visibleRows(cache.value("rows").toList()));
+            SET(relatedTrends, visibleRows(cache.value("related").toList()));
             for (auto v : cache.value("previous").toList())
                 olderWave.insert(v.toString());
         }
@@ -442,12 +478,18 @@ void Engine::recommend(bool force) {
             session = p;
             p->profile.known.unite(olderWave);
             p->pool = cache.value("pool").toList();
-            p->page = 1;
+            p->page = qMax(1, cache.value("page").toInt());
+            p->initialized = true;
             SET(reason, p->label);
+            SET(waveState, p->pool.isEmpty() && (p->page >= 10 || (genres.isEmpty() && p->searchArtists.isEmpty()))
+                          ? QString("end") : QString("ready"));
             return;
         }
-        if (genres.isEmpty() && p->profile.seeds.isEmpty()) {
-            SET(reason, QString("Послушайте трек 10 секунд или поставьте лайк"));
+        if (genres.isEmpty() && p->profile.seeds.isEmpty() && p->searchArtists.isEmpty()) {
+            SET(wave, List{});
+            SET(relatedTrends, List{});
+            SET(reason, QString("Выберите пару любимых жанров или поставьте лайк исполнителю"));
+            SET(waveState, QString("end"));
             return;
         }
         session = p;
@@ -463,17 +505,22 @@ void Engine::fetchWave() {
     if (!p || p->jobs || p->page >= 10)
         return;
     p->error.clear();
-    const bool first = p->page == 0;
+    SET(waveState, QString("loading"));
+    const bool first = !p->initialized;
+    const bool initialRequests = p->page == 0;
     const auto styles = p->profile.styles();
-    const auto ids = first ? p->profile.seeds : QStringList{};
+    const auto terms = styles + p->searchArtists;
+    const auto ids = initialRequests ? p->profile.seeds : QStringList{};
     const int token = waveToken;
-    p->jobs = int(ids.size() + styles.size() * (first ? 2 : 1));
-    if (!p->jobs)
+    p->jobs = int(ids.size() + terms.size() + (initialRequests ? styles.size() : 0));
+    if (!p->jobs) {
+        SET(waveState, QString("end"));
         return;
-    auto receive = [this, token, p, first](Map data, QString error, bool neighbor) {
+    }
+    auto receive = [this, token, p, first, terms](Map data, QString error, bool neighbor) {
         if (p != session || token != waveToken)
             return;
-        if (!error.isEmpty() && !error.contains("404"))
+        if (!error.isEmpty())
             p->error = error;
         int n = 0;
         for (auto v : tracks(data)) {
@@ -496,53 +543,65 @@ void Engine::fetchWave() {
             }
             return qMakePair(pool, similar);
         });
-        ranked.then(this, [this, p, token, first](QPair<List, List> result) {
+        ranked.then(this, [this, p, token, first, terms](QPair<List, List> result) {
             if (token != waveToken || p != session)
                 return;
             p->jobs = 0;
+            if (result.first.isEmpty() && !p->error.isEmpty()) {
+                SET(reason, p->error);
+                SET(waveState, QString("error"));
+                return;
+            }
             ++p->page;
             if (first) {
                 if (result.first.isEmpty()) {
-                    SET(reason, p->error.isEmpty()
-                                    ? QString("Новых совпадений пока нет. Обновите подборку позже.")
-                                    : p->error);
-                    session.reset();
+                    SET(reason, QString("Пока нет новых совпадений"));
+                    if (p->page < 10 && !terms.isEmpty())
+                        fetchWave();
+                    else
+                        SET(waveState, QString("end"));
                     return;
                 }
                 olderWave.clear();
+                p->initialized = true;
                 Music::remember(olderWave, wave);
                 p->pool = result.first.mid(40);
                 SET(wave, result.first.mid(0, 40));
                 SET(relatedTrends, result.second.isEmpty() ? wave : result.second);
                 SET(reason, p->label);
+                SET(waveState, p->pool.isEmpty() && terms.isEmpty() ? QString("end") : QString("ready"));
                 saveWave();
             } else {
                 p->pool += result.first;
                 if (p->wantMore && !p->pool.isEmpty())
                     appendWave();
-                else if (p->pool.isEmpty() && !p->error.isEmpty())
-                    SET(reason, p->error);
+                else if (p->wantMore && p->page < 10 && !terms.isEmpty())
+                    fetchWave();
+                else
+                    SET(waveState, p->pool.isEmpty() ? QString("end") : QString("ready"));
             }
         });
     };
     for (const auto &id : ids)
-        related(id, false, [receive](Map d, QString e) { receive(d, e, true); });
+        related(id, false, [receive](Map d, QString e) { receive(d, e.contains("(404)") ? QString{} : e, true); });
     static const QHash<QString, QString> chartIds{{"hip hop", "hiphoprap"},
                                                   {"r&b", "rbsoul"},
                                                   {"rock", "alternativerock"},
                                                   {"drum and bass", "drumbass"},
                                                   {"deep house", "deephouse"}};
     for (const auto &style : styles) {
-        auto deliver = [receive](Map d, QString e) { receive(d, e, false); };
-        if (first) {
+        auto deliver = [receive](Map d, QString e) { receive(d, e.contains("(404)") ? QString{} : e, false); };
+        if (initialRequests) {
             QString slug = chartIds.value(style, QString(style).remove(' '));
             request("/charts",
                     {{"kind", "trending"}, {"genre", "soundcloud:genres:" + slug}, {"limit", "40"}}, deliver);
         }
-        int offset = QRandomGenerator::global()->bounded(0, 120) + p->page * 100;
+    }
+    for (const auto &term : terms) {
+        const int offset = p->page * 60;
         request("/search/tracks",
-                {{"q", QUrl::toPercentEncoding(style)}, {"limit", "60"}, {"offset", QString::number(offset)}},
-                deliver);
+                {{"q", QUrl::toPercentEncoding(term)}, {"limit", "60"}, {"offset", QString::number(offset)}},
+                [receive](Map d, QString e) { receive(d, e, false); });
     }
 }
 void Engine::saveWave() {
@@ -550,11 +609,11 @@ void Engine::saveWave() {
     if (!p)
         return;
     auto saved = QtConcurrent::run(&waveIO, [file = dir + "/wave.json", key = p->key, rows = wave,
-                                             neighbors = relatedTrends, pool = p->pool,
+                                             neighbors = relatedTrends, pool = p->pool, page = p->page,
                                              previous = olderWave.values()] {
         Map cache{{"key", key},   {"time", QDateTime::currentSecsSinceEpoch()},
                   {"rows", rows}, {"related", neighbors},
-                  {"pool", pool}, {"previous", previous}};
+                  {"pool", pool}, {"previous", previous}, {"page", page}};
         QSaveFile out(file);
         if (out.open(QIODevice::WriteOnly)) {
             auto bytes = QJsonDocument::fromVariant(cache).toJson(QJsonDocument::Compact);
@@ -565,24 +624,48 @@ void Engine::saveWave() {
 }
 void Engine::appendWave() {
     auto p = session;
-    if (!p || !p->page || wave.size() >= 400)
+    if (!p || p->jobs || wave.size() >= 400)
         return;
     p->wantMore = p->pool.isEmpty();
     if (!p->wantMore) {
-        List next = wave + p->pool.mid(0, 40);
-        p->pool = p->pool.mid(40);
-        SET(wave, next);
+        SET(waveState, QString("loading"));
+        const int count = qMin(40, 400 - int(wave.size()));
+        auto added = p->pool.mid(0, count);
+        p->pool = p->pool.mid(count);
+        SET(wave, wave + added);
+        if (waveQueue) {
+            for (const auto &track : added)
+                if (locate(queue, track.toMap()) < 0 && locate(playNext, track.toMap()) < 0)
+                    queue << track;
+            emit queueChanged();
+        }
         SET(reason, p->label);
+        SET(waveState, wave.size() >= 400 ||
+                      (p->pool.isEmpty() && (p->page >= 10 || (genres.isEmpty() && p->searchArtists.isEmpty())))
+                      ? QString("end") : QString("ready"));
         saveWave();
-    }
-    if (p->pool.size() < 50 && !p->jobs)
+    } else if (p->page < 10) {
         fetchWave();
+    } else {
+        SET(waveState, QString("end"));
+    }
 }
 void Engine::findSimilar(Map t, bool force) {
     const int token = ++similarToken;
     const auto id = str(t);
+    const bool localFile = !str(t, "path").isEmpty() || id.toLongLong() <= 0;
+    List folder;
+    if (localFile && !str(t, "path").isEmpty()) {
+        const auto directory = QFileInfo(str(t, "path")).absolutePath();
+        for (const auto &v : local) {
+            const auto track = v.toMap();
+            if (str(track) != id && QFileInfo(str(track, "path")).absolutePath() == directory)
+                folder << v;
+        }
+    }
+    SET(sameFolder, folder);
     const auto cache = similarCache.value(id);
-    if (!force && cache.first > QDateTime::currentSecsSinceEpoch()) {
+    if (!localFile && !force && cache.first > QDateTime::currentSecsSinceEpoch()) {
         SET(similar, cache.second);
         SET(similarInfo, QString("Похожих треков: %1").arg(similar.size()));
         return;
@@ -593,20 +676,8 @@ void Engine::findSimilar(Map t, bool force) {
     Music::Profile profile;
     profile.add(t, 1.);
     QStringList queries = Music::tags(t).mid(0, 2);
-    const bool localFile = !str(t, "path").isEmpty() || id.toLongLong() <= 0;
-    if (localFile && queries.isEmpty()) {
-        auto artist = str(t, "artist").trimmed();
-        if (artist.isEmpty() || artist == "Неизвестный артист") {
-            auto base = QFileInfo(str(t, "path")).completeBaseName();
-            artist = base.contains(" - ") ? base.section(" - ", 0, 0).trimmed() : QString();
-        }
-        if (!artist.isEmpty())
-            queries << artist;
-        if (!genres.isEmpty())
-            queries << genres.first();
-        if (queries.isEmpty())
-            queries << "popular music";
-    }
+    if (localFile && !Music::artistKey(t).isEmpty())
+        queries.prepend(str(t, "artist"));
     auto supplement = [=, this](Map data, QString err) {
         if (token != similarToken)
             return;
@@ -619,32 +690,33 @@ void Engine::findSimilar(Map t, bool force) {
         if (localFile) {
             for (auto v : local) {
                 const auto track = v.toMap();
-                if (QFileInfo(str(track, "path")).absolutePath() == QFileInfo(str(t, "path")).absolutePath())
-                    batch->neighbors[str(track)] = .5;
-                batch->candidates.append(track);
+                if (Music::matches(t, track))
+                    batch->candidates.append(track);
             }
         }
         auto finish = [=, this](Map more, QString error) {
             if (token != similarToken)
                 return;
-            batch->candidates += tracks(more);
+            for (const auto &entry : tracks(more))
+                if (!localFile || Music::matches(t, entry.toMap()))
+                    batch->candidates << entry;
             if (!error.isEmpty())
                 batch->error = error;
             if (--batch->jobs)
                 return;
             auto list = profile.rank(batch->candidates, batch->neighbors, 0, {}, false).mid(0, 40);
-            if (!list.isEmpty()) {
+            if (!list.isEmpty() && !localFile) {
                 if (similarCache.size() >= 96)
                     similarCache.erase(similarCache.begin());
                 similarCache[id] = {QDateTime::currentSecsSinceEpoch() + 1800, list};
-                SET(similar, list);
             }
+            SET(similar, list);
             SET(similarInfo, !list.isEmpty()          ? QString("Похожих треков: %1").arg(list.size())
                              : batch->error.isEmpty() ? QString("Похожих треков пока нет")
                                                       : batch->error);
         };
-        bool enough =
-            !localFile && profile.rank(batch->candidates, batch->neighbors, 0, {}, false).size() >= 12;
+        const bool enough = (localFile && offline) ||
+            (!localFile && profile.rank(batch->candidates, batch->neighbors, 0, {}, false).size() >= 12);
         batch->jobs = enough ? 1 : 1 + int(queries.size());
         finish({}, {});
         if (!enough)
@@ -660,3 +732,16 @@ void Engine::findSimilar(Map t, bool force) {
     else
         related(id, force, supplement);
 }
+
+#ifdef SOUNDBORN_TESTS
+bool Engine::verifyWaveQueue(const List &items) {
+    session = std::make_shared<WaveSession>();
+    session->initialized = true;
+    session->page = 10;
+    session->pool = items.mid(1);
+    SET(wave, items.mid(0, 1));
+    playWave(0);
+    appendWave();
+    return wave == items && queue == items && waveState == "end";
+}
+#endif

@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "ranking.h"
 #include <QGuiApplication>
 #include <QClipboard>
 #include <QDesktopServices>
@@ -8,7 +9,7 @@ static Map defaults() {
             {"blur", 0}, {"brightness", 0}, {"saturation", 0}, {"ui_scale", 100},
             {"radius", 10}, {"card_size", 204}, {"reduce_motion", false}, {"mica", false},
             {"cover_accent", false}, {"custom_bg", ""}, {"custom_surface", ""}, {"custom_fg", ""},
-            {"cards", false}, {"discord", false},
+            {"cards", false}, {"discord", false}, {"taste_genres", QStringList{}},
             {"theme", "graphite"},     {"accent", "#ff5500"},    {"caption_color", "#000000"},
             {"compact_rows", false},   {"show_plays", true},     {"wallpaper_path", ""},
             {"wallpaper_opacity", 42}, {"wallpaper_fit", false}, {"ui_transparency", 0},
@@ -60,6 +61,7 @@ Engine::Engine(QString path, QString legacy, bool off) : dir(path), offline(off)
     playlists = data["playlists"].toList();
     local = data["local_tracks"].toList();
     history = data["history"].toList();
+    disliked = data["disliked"].toList();
     for (auto it : history.mid(0, 12))
         recent << it.toMap().value("track", it);
     volume = qBound(0., data.value("volume", 0.75).toDouble(), 1.);
@@ -91,6 +93,7 @@ Engine::Engine(QString path, QString legacy, bool off) : dir(path), offline(off)
         });
 }
 Engine::~Engine() {
+    finishListening(false);
     cancelDownload();
     cancel();
     flush();
@@ -111,7 +114,7 @@ void Engine::change(QString key) {
 void Engine::flush() {
     if (dirty.isEmpty())
         return;
-    Map all{{"likes", likes},     {"playlists", playlists}, {"local_tracks", local},
+    Map all{{"likes", likes}, {"disliked", disliked}, {"playlists", playlists}, {"local_tracks", local},
             {"history", history}, {"settings", settings},   {"volume", volume}};
     QSqlQuery q(db);
     bool ok = db.transaction() && q.prepare("INSERT OR REPLACE INTO library VALUES (?,?)");
@@ -137,23 +140,30 @@ void Engine::flush() {
 void Engine::setting(QString key, QVariant v) {
     if (!settings.contains(key) || settings[key] == v)
         return;
+    const auto period = settings.value("history_days");
+    const auto taste = settings.value("taste_genres");
     settings[key] = v;
-    if (key=="history_days") recommend(true);
-    emit settingsChanged();
-    change("settings");
+    settingsUpdated(period, taste);
 }
 void Engine::resetGroup(QStringList keys) {
+    const auto period = settings.value("history_days");
+    const auto taste = settings.value("taste_genres");
     auto base=defaults();
     for(const auto &key:keys)
         if(base.contains(key)) settings[key]=base.value(key);
     if(keys.contains("wallpaper_path")) setWallpaper({});
-    if(keys.contains("history_days")) recommend(true);
-    emit settingsChanged();
-    change("settings");
+    settingsUpdated(period, taste);
 }
 void Engine::resetSettings() {
+    const auto period = settings.value("history_days");
+    const auto taste = settings.value("taste_genres");
     settings = defaults();
     setWallpaper({});
+    settingsUpdated(period, taste);
+}
+void Engine::settingsUpdated(QVariant previousPeriod, QVariant previousTaste) {
+    if (previousPeriod != settings.value("history_days") || previousTaste != settings.value("taste_genres"))
+        recommend(true);
     emit settingsChanged();
     change("settings");
 }
@@ -161,12 +171,45 @@ void Engine::like(Map t) {
     if (!t.contains("id"))
         return;
     int row = locate(likes, t);
-    if (row < 0)
+    if (row < 0) {
+        t["liked_at"] = QDateTime::currentSecsSinceEpoch();
         likes.prepend(t);
-    else
+    } else
         likes.removeAt(row);
     emit likesChanged();
     change("likes");
+}
+void Engine::dislike(Map track) {
+    if (str(track).isEmpty())
+        return;
+    if (locate(disliked, track) < 0) {
+        disliked.prepend(track);
+        change("disliked");
+    }
+    const int liked = locate(likes, track);
+    if (liked >= 0) {
+        likes.removeAt(liked);
+        emit likesChanged();
+        change("likes");
+    }
+    const auto equivalent = [&track](const QVariant &entry) {
+        const auto candidate = entry.toMap();
+        return str(candidate) == str(track) || Music::identity(candidate) == Music::identity(track);
+    };
+    auto remove = [equivalent](List rows) {
+        rows.removeIf(equivalent);
+        return rows;
+    };
+    SET(wave, remove(wave));
+    SET(relatedTrends, remove(relatedTrends));
+    if (waveQueue) {
+        for (int i = int(queue.size()) - 1; i > index; --i)
+            if (equivalent(queue[i]))
+                queue.removeAt(i);
+        emit queueChanged();
+    }
+    emit notice("Скрыто из рекомендаций");
+    recommend(true);
 }
 void Engine::playlist(QString op, int row, QString name, Map track) {
     name = name.trimmed();
@@ -211,20 +254,27 @@ void Engine::removeLocal(Map t) {
         change("local_tracks");
     }
 }
-void Engine::record() {
-    if (current.isEmpty() || started || !playing)
+void Engine::record(QString signal) {
+    if (current.isEmpty())
         return;
-    started = true;
-    int count = 1;
+    Map entry;
     for (int i = 0; i < history.size(); i++) {
         auto item = history[i].toMap();
         if (str(item.value("track", item).toMap()) == str(current)) {
-            count += item["count"].toInt();
+            entry = item;
             history.removeAt(i);
             break;
         }
     }
-    history.prepend(Map{{"track", current}, {"at", QDateTime::currentSecsSinceEpoch()}, {"count", count}});
+    const auto now = QDateTime::currentSecsSinceEpoch();
+    entry["track"] = current;
+    entry["at"] = now;
+    entry["signal"] = signal;
+    if (signal == "completed") {
+        entry["completed"] = qMin(1000, entry.value("completed").toInt() + 1);
+        entry["completed_at"] = now;
+    }
+    history.prepend(entry);
     if (history.size() > 240)
         history.resize(240);
     recent.clear();
