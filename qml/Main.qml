@@ -99,9 +99,11 @@ ApplicationWindow {
     property int trendMode: 0
     property int previousPage: 0
     property var similarSeed: ({})
+    property bool showSameFolder: false
+    property var tasteDraft: []
     property string originalTitle
     property real previousScroll
-    property var rows: page === 8 ? b.similar : page === 0 ? (section === 0 ? b.wave : section === 1 ? (trendMode === 2 ? b.relatedTrends : b.trends) : b.recent) : page === 1 ? b.results : page === 2 ? b.likes : page === 3 ? (activeList.tracks || []) : page === 4 ? b.local : page === 7 ? b.queue : []
+    property var rows: page === 8 ? (showSameFolder ? b.sameFolder : b.similar) : page === 0 ? (section === 0 ? b.wave : section === 1 ? (trendMode === 2 ? b.relatedTrends : b.trends) : b.recent) : page === 1 ? b.results : page === 2 ? b.likes : page === 3 ? (activeList.tracks || []) : page === 4 ? b.local : page === 7 ? b.queue : []
 
     property var chosen: ({})
     property int editRow: -1
@@ -128,6 +130,7 @@ ApplicationWindow {
         }
         originalTitle = t.title || "Без названия";
         similarSeed = Object.assign({}, t);
+        showSameFolder = false;
         b.findSimilar(similarSeed, false);
         page = 8;
         list.positionViewAtBeginning();
@@ -740,12 +743,13 @@ ApplicationWindow {
                     primary: true
                     glyph: "play"
                     text: "Слушать подборку"
-                    onClicked: win.b.play(win.b.wave, 0)
+                    onClicked: win.b.playWave(0)
                 }
                 Btn {
                     visible: win.page === 0 && win.section === 0
-                    text: "Обновить подборку"
-                    onClicked: win.b.recommend(true)
+                    enabled: win.b.waveState !== "loading"
+                    text: win.b.waveState === "loading" ? "Загрузка…" : win.b.waveState === "error" ? "Повторить" : "Обновить подборку"
+                    onClicked: win.b.waveState === "error" ? win.b.appendWave() : win.b.recommend(true)
                 }
                 Btn {
                     visible: win.page === 3 && win.pl === -1
@@ -807,6 +811,73 @@ ApplicationWindow {
                             list.positionViewAtBeginning();
                         }
                     }
+                }
+            }
+            RowLayout {
+                visible: win.page === 8 && win.b.sameFolder.length > 0
+                Btn {
+                    text: "Похожие"
+                    primary: !win.showSameFolder
+                    onClicked: {
+                        win.showSameFolder = false;
+                        list.positionViewAtBeginning();
+                    }
+                }
+                Btn {
+                    text: "Из той же папки"
+                    primary: win.showSameFolder
+                    onClicked: {
+                        win.showSameFolder = true;
+                        list.positionViewAtBeginning();
+                    }
+                }
+            }
+            Flow {
+                Layout.fillWidth: true
+                visible: win.page === 0 && win.section === 0 && win.b.needsTaste
+                spacing: 8
+                Repeater {
+                    model: [["Хип-хоп", "hip hop"], ["Рок", "rock"], ["Электроника", "electronic"], ["Поп", "pop"], ["Джаз", "jazz"], ["Классика", "classical"]]
+                    delegate: Btn {
+                        required property var modelData
+                        text: modelData[0]
+                        primary: win.tasteDraft.includes(modelData[1])
+                        onClicked: {
+                            let selected = win.tasteDraft.slice();
+                            const i = selected.indexOf(modelData[1]);
+                            if (i >= 0)
+                                selected.splice(i, 1);
+                            else if (selected.length < 3)
+                                selected.push(modelData[1]);
+                            win.tasteDraft = selected;
+                        }
+                    }
+                }
+                Btn {
+                    text: "Подобрать по жанрам"
+                    enabled: win.tasteDraft.length > 0 && win.b.waveState !== "loading"
+                    primary: true
+                    onClicked: win.b.setting("taste_genres", win.tasteDraft)
+                }
+            }
+            Txt {
+                visible: win.page === 7 && win.b.playNext.length > 0
+                text: visible ? "Далее вручную · " + win.b.playNext.map(t => t.title || "Без названия").join("  →  ") : ""
+                color: win.muted
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+            }
+            RowLayout {
+                visible: win.page === 0 && win.section === 0 && win.b.wave.length > 0
+                Btn {
+                    visible: win.b.waveState === "ready"
+                    text: "Ещё треки"
+                    onClicked: win.b.appendWave()
+                }
+                Txt {
+                    visible: win.b.waveState === "end"
+                    text: "Все треки подборки загружены"
+                    color: win.muted
                 }
             }
             RowLayout {
@@ -909,12 +980,9 @@ ApplicationWindow {
                     onTriggered: if (list.visible && !list.moving && track)
                         win.b.prepare(track)
                 }
-                property int requestedAt: -1
-                onCountChanged: requestedAt = -1
                 onContentYChanged: {
                     prepare.stop();
-                    if (win.page === 0 && win.section === 0 && count > 0 && contentHeight > height && contentY - originY + height >= 0.7 * contentHeight && requestedAt !== count) {
-                        requestedAt = count;
+                    if (win.page === 0 && win.section === 0 && win.b.waveState === "ready" && count > 0 && contentHeight > height && contentY - originY + height >= 0.7 * contentHeight) {
                         win.b.appendWave();
                     }
                 }
@@ -948,6 +1016,8 @@ ApplicationWindow {
                             win.b.toggle();
                         else if (win.page === 7)
                             win.b.jump(index);
+                        else if (win.page === 0 && win.section === 0)
+                            win.b.playWave(index);
                         else
                             win.b.play(win.rows, index);
                     }
@@ -1071,7 +1141,7 @@ ApplicationWindow {
                             if (win.page === 8)
                                 return "";
                             if (win.page === 0)
-                                return ["Поставьте лайк или послушайте несколько треков", "Выберите жанр или перейдите к поиску", "Здесь появятся треки, которые вы слушали"][win.section];
+                                return ["Выберите любимые жанры или найдите артистов и поставьте лайки", "Выберите жанр или перейдите к поиску", "Здесь появятся треки, которые вы слушали"][win.section];
                             if (win.page === 1)
                                 return searchBox.text.trim().length < 2 ? "Начните вводить название или имя артиста" : "";
                             if (win.page === 2)
@@ -1984,6 +2054,11 @@ ApplicationWindow {
         Option {
             text: "Играть следующим"
             onTriggered: win.b.enqueue(win.chosen, true)
+        }
+        Option {
+            text: "Не интересно"
+            visible: win.page === 0 && (win.section === 0 || (win.section === 1 && win.trendMode === 2))
+            onTriggered: win.b.dislike(win.chosen)
         }
         Option {
             text: "Добавить в очередь"
