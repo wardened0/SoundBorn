@@ -192,18 +192,20 @@ void Engine::getAsset(QByteArray expected) {
 }
 #ifdef SOUNDBORN_TESTS
 bool verifyUpdate(Engine &e) {
-    const QString name = "SoundBorn-Setup-2.2.2-x64.exe";
-    const QString base = "https://github.com/wardened0/SoundBorn/releases/download/v2.2.2/";
+    const auto version = QString("%1.%2.%3").arg(SB_MAJOR).arg(SB_MINOR).arg(SB_PATCH + 1);
+    const auto tag = "v" + version;
+    const QString name = "SoundBorn-Setup-" + version + "-x64.exe";
+    const QString base = "https://github.com/wardened0/SoundBorn/releases/download/" + tag + "/";
     auto asset = [&](QString n) { return QJsonObject{{"name", n}, {"browser_download_url", base + n}}; };
     auto hex = QCryptographicHash::hash("test", QCryptographicHash::Sha256).toHex();
     e.readRelease(
-        {{"tag_name", "v2.2.2"}, {"assets", QJsonArray{asset(name), asset(name.chopped(4) + ".sha256")}}});
+        {{"tag_name", tag}, {"assets", QJsonArray{asset(name), asset(name.chopped(4) + ".sha256")}}});
     if (!e.update.contains("exe") || !e.update.contains("sum") ||
         e.update.value("automatic").toBool() != installed())
         return false;
     auto bad = asset(name);
     bad.insert("browser_download_url", "https://github.com.evil.invalid/" + name);
-    e.readRelease({{"tag_name", "v2.2.2"}, {"assets", QJsonArray{bad}}});
+    e.readRelease({{"tag_name", tag}, {"assets", QJsonArray{bad}}});
     return !e.update.contains("exe") && !allowed(QUrl("https://github.com.evil.invalid")) &&
            !allowed(QUrl("http://github.com")) && !allowed(QUrl("https://user@github.com")) &&
            allowed(QUrl("https://release-assets.githubusercontent.com/a")) &&
