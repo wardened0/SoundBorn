@@ -204,7 +204,7 @@ int main(int argc, char **argv) {
     window->show();
 #ifdef SOUNDBORN_TESTS
     if (args.contains("--release-test")) {
-        app.setApplicationVersion("2.2.0");
+        app.setApplicationVersion("2.2.1");
         QObject::connect(&engine,&Engine::updateInfoChanged,&app,[&]{
             qInfo()<<"probe update"<<engine.updateInfo;
             if(engine.updateInfo=="verified") app.exit(0);
