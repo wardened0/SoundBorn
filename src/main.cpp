@@ -357,11 +357,12 @@ int main(int argc, char **argv) {
             engine.readRelease({{"tag_name", "v2.0.10"}});
             if (!engine.update.isEmpty())
                 return 38;
-            engine.readRelease({{"tag_name", "v2.2.2"}, {"prerelease", true}});
+            const auto nextTag = QString("v%1.%2.%3").arg(SB_MAJOR).arg(SB_MINOR).arg(SB_PATCH + 1);
+            engine.readRelease({{"tag_name", nextTag}, {"prerelease", true}});
             if (!engine.update.isEmpty())
                 return 39;
-            engine.readRelease({{"tag_name", "v2.2.2"}, {"body", "Новая версия доступна для скачивания."}});
-            if (engine.update.value("version").toString() != "2.2.2")
+            engine.readRelease({{"tag_name", nextTag}, {"body", "Новая версия доступна для скачивания."}});
+            if (engine.update.value("version").toString() != nextTag.mid(1))
                 return 40;
         }
         if (page == 12)
