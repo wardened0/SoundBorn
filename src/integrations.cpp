@@ -11,6 +11,7 @@ class Presence final : public QObject {
     bool ready = false;
     bool usePlaying = false;
     QString lastActivity;
+    QJsonValue lastSent{QJsonValue::Undefined};
     int endpoint = 0;
     qint64 lastStart = 0;
 
@@ -61,6 +62,9 @@ class Presence final : public QObject {
             data.insert("assets", assets);
             activity = data;
         }
+        if (activity == lastSent)
+            return;
+        lastSent = activity;
         QJsonObject args{{"pid", QCoreApplication::applicationPid()}, {"activity", activity}};
         QJsonObject msg{{"cmd", "SET_ACTIVITY"}, {"args", args},
                         {"nonce", QUuid::createUuid().toString(QUuid::Id128)}};
@@ -87,12 +91,15 @@ class Presence final : public QObject {
             const auto response = QJsonDocument::fromJson(body).object();
             const auto event = response.value("evt").toString();
             if (event == "READY") {
+                lastSent = QJsonValue::Undefined;
                 ready = true;
                 usePlaying = false;
                 reconnect.stop();
                 report("Discord подключён");
                 publish();
             } else if (!lastActivity.isEmpty() && response["nonce"].toString() == lastActivity) {
+                if (event == "ERROR")
+                    lastSent = QJsonValue::Undefined;
                 const auto data = response["data"].toObject();
                 if (!usePlaying && (event == "ERROR" || (data.contains("type") && data["type"].toInt() != 2))) {
                     usePlaying = true;
@@ -158,10 +165,6 @@ class Presence final : public QObject {
         });
         connect(&engine, &Engine::playingChanged, this, [this] { debounce.start(350); });
         connect(&debounce, &QTimer::timeout, this, &Presence::publish);
-        auto refresh = new QTimer(this);
-        refresh->setInterval(15000);
-        connect(refresh, &QTimer::timeout, this, [this] { if (engine.playing) publish(); });
-        refresh->start();
         configure();
     }
     ~Presence() override { pipe.disconnect(this); }

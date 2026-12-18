@@ -23,6 +23,20 @@ QString normalize(QString value) {
                                                   {"drum bass", "drum and bass"},
                                                   {"dnb", "drum and bass"},
                                                   {"drum n bass", "drum and bass"},
+                                                  {"drumbass", "drum and bass"},
+                                                  {"d n b", "drum and bass"},
+                                                  {"d b", "drum and bass"},
+                                                  {"днб", "drum and bass"},
+                                                  {"deephouse", "deep house"},
+                                                  {"дип хаус", "deep house"},
+                                                  {"хаус", "house"},
+                                                  {"техно", "techno"},
+                                                  {"hiphop rap", "hip hop"},
+                                                  {"хипхоп", "hip hop"},
+                                                  {"rbsoul", "r&b"},
+                                                  {"jazz blues", "jazz"},
+                                                  {"джаз", "jazz"},
+                                                  {"классика", "classical"},
                                                   {"электроника", "electronic"},
                                                   {"рок", "rock"},
                                                   {"поп", "pop"},
@@ -30,6 +44,9 @@ QString normalize(QString value) {
                                                   {"music", ""},
                                                   {"unknown", ""}};
     value = plain(value);
+    static const QRegularExpression noise(R"(^(?:free|prod|prod by|(?:19|20)\d\d)(?: |$))");
+    if (noise.match(value).hasMatch())
+        return {};
     return synonyms.value(value, value).left(60);
 }
 QStringList tags(const Map &t) {
@@ -61,6 +78,17 @@ QString identity(const Map &t) {
 QString artistKey(const Map &t) {
     auto artist = plain(str(t, "artist"));
     return artist == "неизвестный артист" || artist == "unknown artist" ? QString{} : artist;
+}
+List variants(const Map &match, const List &rows) {
+    const auto key = identity(match);
+    List exact, others;
+    for (const auto &row : rows) {
+        auto track = row.toMap();
+        const bool same = key.startsWith("pair:") && identity(track) == key;
+        track["exact"] = same;
+        (same ? exact : others).append(track);
+    }
+    return exact + others;
 }
 bool matches(const Map &source, const Map &candidate) {
     const auto artist = artistKey(source);
@@ -95,13 +123,20 @@ void Profile::add(const Map &t, double weight) {
     if (!artist.isEmpty())
         artists[artist] += weight;
 }
-Profile Profile::build(const List &history, const List &likes, int days, qint64 now, unsigned seed) {
+Profile Profile::build(const List &history, const List &likes, int days, qint64 now, unsigned seed,
+                       const List &hidden) {
     Profile p;
+    remember(p.known, hidden);
+    const auto blocked = p.known;
+    auto excluded = [&blocked](const Map &track) {
+        return !blocked.isEmpty() && (blocked.contains("id:" + str(track)) || blocked.contains(identity(track)));
+    };
     if (days != 3 && days != 30)
         days = 7;
     int recent = 0;
     for (const auto &v : history)
-        if (now - v.toMap().value("at").toLongLong() < days * 86400)
+        if (now - v.toMap().value("at").toLongLong() < days * 86400 &&
+            !excluded(v.toMap().value("track", v).toMap()))
             ++recent;
     if (recent < 5)
         days = 30;
@@ -110,6 +145,8 @@ Profile Profile::build(const List &history, const List &likes, int days, qint64 
     for (const auto &v : history) {
         const auto entry = v.toMap();
         auto t = entry.value("track", v).toMap();
+        if (excluded(t))
+            continue;
         double age = std::max(0., (now - entry.value("at").toLongLong()) / 86400.);
         const auto lastComplete = entry.value("completed_at").toLongLong();
         const double completeAge = std::max(0., (now - lastComplete) / 86400.);
@@ -125,6 +162,8 @@ Profile Profile::build(const List &history, const List &likes, int days, qint64 
     }
     for (const auto &v : likes) {
         auto t = v.toMap();
+        if (excluded(t))
+            continue;
         const auto at = t.value("liked_at").toLongLong();
         const double age = std::max(0., (now - at) / 86400.);
         const double likeWeight = at ? 2. + 2. * std::exp(-age / 14.) : 2.;
@@ -136,17 +175,21 @@ Profile Profile::build(const List &history, const List &likes, int days, qint64 
     QSet<QString> selectedArtists;
     for (const auto &[weight, track] : scores) {
         const auto artist = artistKey(track);
-        if (weight < .3 || selectedArtists.contains(artist) || p.seeds.contains(str(track)))
+        const auto artistId = str(track, "artist_id");
+        if (weight < .3 || selectedArtists.contains(artist) || p.seeds.contains(str(track)) ||
+            p.artistIds.contains(artistId))
             continue;
         selectedArtists.insert(artist);
         p.seeds << str(track);
-        if (p.seeds.size() == 3)
+        if (artistId.toLongLong() > 0)
+            p.artistIds << artistId;
+        if (p.seeds.size() == 30)
             break;
     }
     return p;
 }
 List Profile::rank(const List &candidates, const QHash<QString, double> &related, unsigned seed,
-                   const List &shown, bool shuffle) const {
+                   const List &shown, bool shuffle, bool waveOnly) const {
     struct Choice {
         Map track;
         double score;
@@ -212,6 +255,10 @@ List Profile::rank(const List &candidates, const QHash<QString, double> &related
         for (int i = 0; i < top.size(); ++i)
             if (labels.contains(top[i]))
                 similarity += 2. / (1. + i);
+        if (waveOnly && (str(t, "policy") == "SNIP" ||
+            (!similarity && !artists.contains(artist) && !artistIds.contains(str(t, "artist_id")) &&
+             !(match.affinity > 0 && top.isEmpty()))))
+            continue;
         double score = 1. + match.affinity * 5. + similarity +
                        std::min(3., artists.value(artist) * .65) +
                        .045 * std::log1p(std::max(0., t.value("likes").toDouble()));

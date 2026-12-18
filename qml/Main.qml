@@ -426,6 +426,27 @@ ApplicationWindow {
             border.color: field.activeFocus ? win.accent : win.line
         }
     }
+    component DeviceChoice: ComboBox {
+        id: choice
+        Layout.fillWidth: true
+        Layout.preferredWidth: 1
+        textRole: "name"
+        valueRole: "id"
+        font.pixelSize: 13
+        palette.buttonText: win.fg
+        palette.text: win.fg
+        palette.windowText: win.fg
+        palette.window: win.surface
+        palette.base: win.surface
+        palette.button: win.surface
+        palette.highlight: win.accent
+        background: Rectangle {
+            implicitHeight: 40
+            color: win.tint(win.surface, 0.88)
+            radius: win.cfg.radius
+            border.color: choice.activeFocus ? win.accent : win.line
+        }
+    }
     component Cover: Rectangle {
         id: art
         property var track: ({})
@@ -749,7 +770,7 @@ ApplicationWindow {
                     visible: win.page === 0 && win.section === 0
                     enabled: win.b.waveState !== "loading"
                     text: win.b.waveState === "loading" ? "Загрузка…" : win.b.waveState === "error" ? "Повторить" : "Обновить подборку"
-                    onClicked: win.b.waveState === "error" ? win.b.appendWave() : win.b.recommend(true)
+                    onClicked: win.b.waveState === "error" ? win.b.retryWave() : win.b.recommend(true)
                 }
                 Btn {
                     visible: win.page === 3 && win.pl === -1
@@ -925,7 +946,7 @@ ApplicationWindow {
                     onState: index === win.genre
                     onClicked: {
                         win.genre = index;
-                        win.b.charts(genreList.personal ? "style:" + modelData : ["all-music", "electronic", "hiphoprap", "alternativerock", "pop", "rbsoul", "indie", "jazzblues", "classical"][index]);
+                        win.b.charts(genreList.personal ? "style:" + modelData : ["all-music", "electronic", "hip hop rap", "rock", "pop", "r&b soul", "indie", "jazz", "classical"][index]);
                     }
                 }
             }
@@ -966,6 +987,18 @@ ApplicationWindow {
                 cacheBuffer: Math.ceil(height * 2)
                 model: trackRows
                 objectName: "tracks"
+                readonly property bool inWave: win.page === 0 && win.section === 0
+                Binding {
+                    target: win.b
+                    property: "scrollingWave"
+                    value: list.inWave && (list.moving || trackWheel.tween.running || scrollPause.running)
+                }
+                Binding {
+                    target: win.b
+                    property: "browsingWave"
+                    value: list.inWave && (win.b.scrollingWave || list.contentY > list.originY + 1)
+                }
+                Timer { id: scrollPause; interval: 1000 }
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.vertical: ScrollBar {}
                 SmoothWheel {
@@ -982,6 +1015,8 @@ ApplicationWindow {
                 }
                 onContentYChanged: {
                     prepare.stop();
+                    if (inWave)
+                        scrollPause.restart();
                     if (win.page === 0 && win.section === 0 && win.b.waveState === "ready" && count > 0 && contentHeight > height && contentY - originY + height >= 0.7 * contentHeight) {
                         win.b.appendWave();
                     }
@@ -1261,23 +1296,25 @@ ApplicationWindow {
                     border.color: win.line
                     ColumnLayout {
                         id: recCol
+                        readonly property int seconds: fragmentTime.text.length ? Number(fragmentTime.text) : -1
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.top: parent.top
                         anchors.margins: 24
-                        spacing: 15
+                        spacing: 10
                         Btn {
                             primary: true
                             glyph: win.b.busy ? "stop" : "mic"
-                            iconSize: 40
-                            Layout.preferredWidth: 86
-                            Layout.preferredHeight: 86
+                            iconSize: 32
+                            Layout.preferredWidth: 64
+                            Layout.preferredHeight: 64
+                            enabled: win.b.busy || micChoice.currentIndex >= 0
                             Layout.alignment: Qt.AlignHCenter
                             tip: win.b.busy ? "Отменить" : "Записать микрофон"
                             onClicked: if (win.b.busy)
                                 win.b.cancel()
                             else
-                                win.b.recognize("mic", "")
+                                win.b.recognize("mic", micChoice.currentValue)
                         }
                         Txt {
                             Layout.fillWidth: true
@@ -1293,7 +1330,37 @@ ApplicationWindow {
                             font.pixelSize: 13
                             color: win.muted
                             wrapMode: Text.Wrap
-                            text: win.b.busy ? "Нажмите квадрат для отмены" : "Анализируем 10 секунд звука. Отпечаток отправляется в Shazam."
+                            text: win.b.captureDevice || (win.b.busy ? "Нажмите квадрат для отмены" : "Анализируем 10 секунд звука. Отпечаток отправляется в Shazam.")
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: 6
+                            radius: 3
+                            visible: !!win.b.captureDevice
+                            color: win.line
+                            Rectangle {
+                                width: parent.width * win.b.signalLevel
+                                height: parent.height
+                                radius: 3
+                                color: win.accent
+                            }
+                        }
+                        GridLayout {
+                            columns: 2
+                            Layout.fillWidth: true
+                            enabled: !win.b.busy
+                            Txt { text: "Микрофон" }
+                            DeviceChoice {
+                                id: micChoice
+                                model: win.b.microphones
+                                displayText: currentText || "Нет микрофона"
+                            }
+                            Txt { text: "Выход Windows" }
+                            DeviceChoice {
+                                id: outputChoice
+                                model: win.b.outputs
+                                displayText: currentText || "Нет устройства вывода"
+                            }
                         }
                         RowLayout {
                             Layout.fillWidth: true
@@ -1302,12 +1369,13 @@ ApplicationWindow {
                                 id: link
                                 placeholderText: "Ссылка на видео или аудио"
                                 Layout.fillWidth: true
-                                onAccepted: win.b.recognize("url", text)
+                                onAccepted: if (recCol.seconds <= 86400) win.b.recognize("url", text, recCol.seconds)
                             }
                             Btn {
                                 text: "Найти по ссылке"
+                                enabled: !fragmentTime.text.length || fragmentTime.acceptableInput
                                 primary: true
-                                onClicked: win.b.recognize("url", link.text)
+                                onClicked: win.b.recognize("url", link.text, recCol.seconds)
                             }
                         }
                         RowLayout {
@@ -1316,20 +1384,23 @@ ApplicationWindow {
                             spacing: 8
                             Btn {
                                 text: "Играющий трек"
-                                onClicked: win.b.recognize("current", "")
+                                enabled: !fragmentTime.text.length || fragmentTime.acceptableInput
+                                onClicked: win.b.recognize("current", "", recCol.seconds)
                             }
                             Btn {
                                 text: "Системный звук"
                                 tip: "Записать звук устройства вывода Windows"
-                                onClicked: win.b.recognize("desktop", "")
+                                enabled: outputChoice.currentIndex >= 0
+                                onClicked: win.b.recognize("desktop", outputChoice.currentValue)
                             }
                             Btn {
                                 text: "Из файла…"
+                                enabled: !fragmentTime.text.length || fragmentTime.acceptableInput
                                 onClicked: audioFile.open()
                             }
                         }
                         RowLayout {
-                            visible: win.b.canRetry && !win.b.busy
+                            enabled: !win.b.busy
                             Layout.alignment: Qt.AlignHCenter
                             Txt {
                                 text: "Начать с отметки, с"
@@ -1337,7 +1408,7 @@ ApplicationWindow {
                             Input {
                                 id: fragmentTime
                                 Layout.preferredWidth: 85
-                                text: "30"
+                                placeholderText: "Авто"
                                 validator: IntValidator {
                                     bottom: 0
                                     top: 86400
@@ -1345,6 +1416,7 @@ ApplicationWindow {
                             }
                             Btn {
                                 text: "Другой фрагмент"
+                                visible: win.b.canRetry
                                 enabled: fragmentTime.acceptableInput
                                 onClicked: win.b.retryFragment(Number(fragmentTime.text))
                             }
@@ -1381,12 +1453,6 @@ ApplicationWindow {
                             visible: !!win.b.match.title
                             Layout.alignment: Qt.AlignHCenter
                             Btn {
-                                visible: win.b.found.length > 0
-                                primary: true
-                                text: "Слушать"
-                                onClicked: win.b.play(win.b.found, 0)
-                            }
-                            Btn {
                                 text: "Найти в SoundCloud"
                                 onClicked: {
                                     win.go(1);
@@ -1397,6 +1463,37 @@ ApplicationWindow {
                             Btn {
                                 text: "Скопировать"
                                 onClicked: win.b.copy(win.b.match.artist + " — " + win.b.match.title)
+                            }
+                        }
+                        Txt {
+                            visible: win.b.found.length > 0
+                            text: "Варианты в SoundCloud"
+                            font.bold: true
+                            Layout.fillWidth: true
+                        }
+                        Repeater {
+                            model: win.b.found
+                            delegate: RowLayout {
+                                required property var modelData
+                                required property int index
+                                Layout.fillWidth: true
+                                Btn {
+                                    glyph: "play"
+                                    tip: "Слушать в SoundCloud"
+                                    onClicked: win.b.play(win.b.found, index)
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Txt {
+                                        Layout.fillWidth: true
+                                        text: modelData.artist + " — " + modelData.title
+                                    }
+                                    Txt {
+                                        color: win.muted
+                                        font.pixelSize: 12
+                                        text: (modelData.exact ? "Совпадают артист и название" : "Другой вариант") + (modelData.policy === "SNIP" ? " · Превью" : "")
+                                    }
+                                }
                             }
                         }
                     }
@@ -2311,7 +2408,7 @@ ApplicationWindow {
     FileDialog {
         id: audioFile
         nameFilters: ["Аудио и видео (*.mp3 *.flac *.wav *.m4a *.ogg *.aac *.opus *.mp4 *.mov *.mkv *.webm)", "Все файлы (*)"]
-        onAccepted: win.b.recognize("file", selectedFile.toString())
+        onAccepted: win.b.recognize("file", selectedFile.toString(), recCol.seconds)
     }
     ColorDialog {
         id: colorPicker

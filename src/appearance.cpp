@@ -115,6 +115,8 @@ void Engine::setWallpaper(QUrl source) {
         if (token != wallpaperToken)
             return;
         if (!problem.isEmpty()) {
+            if (QUrl(str(settings, "wallpaper_path")) == source)
+                setWallpaper({});
             emit notice(problem);
             return;
         }

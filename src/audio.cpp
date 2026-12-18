@@ -1,10 +1,12 @@
 #include "playback.h"
 #include "engine.h"
+#include "ranking.h"
 #include <QMediaDevices>
 #include <QAudioBuffer>
 #include <QAudioBufferOutput>
 #include <QtConcurrent>
 #include <QtEndian>
+#include <cmath>
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -17,7 +19,8 @@ struct Capture {
     int rate = 0;
     QString error;
 };
-static Capture loopback(std::shared_ptr<std::atomic_bool> stop) {
+static Capture loopback(std::shared_ptr<std::atomic_bool> stop, QString endpoint,
+                        std::shared_ptr<std::atomic_int> level) {
     if (*stop)
         return {};
     auto hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -34,7 +37,7 @@ static Capture loopback(std::shared_ptr<std::atomic_bool> stop) {
     Capture result;
     result.error = "Устройство вывода недоступно";
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices))) ||
-        FAILED(devices->GetDefaultAudioEndpoint(eRender, eMultimedia, &device)) ||
+        FAILED(devices->GetDevice(reinterpret_cast<LPCWSTR>(endpoint.utf16()), &device)) ||
         FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                 reinterpret_cast<void **>(audio.GetAddressOf()))) ||
         FAILED(audio->GetMixFormat(&fmt)))
@@ -55,7 +58,6 @@ static Capture loopback(std::shared_ptr<std::atomic_bool> stop) {
     result.rate = fmt->nSamplesPerSec;
     QElapsedTimer clock;
     clock.start();
-    int peak = 0;
     while (clock.elapsed() < 10000 && !*stop) {
         UINT32 n = 0;
         if (FAILED(input->GetNextPacketSize(&n)))
@@ -68,6 +70,7 @@ static Capture loopback(std::shared_ptr<std::atomic_bool> stop) {
         DWORD flags = 0;
         if (FAILED(input->GetBuffer(&data, &n, &flags, nullptr, nullptr)))
             return result;
+        int peak = 0;
         for (unsigned i = 0; i < n; i++) {
             double sum = 0;
             if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT))
@@ -81,8 +84,9 @@ static Capture loopback(std::shared_ptr<std::atomic_bool> stop) {
             result.pcm.append(reinterpret_cast<char *>(&value), 2);
         }
         input->ReleaseBuffer(n);
+        level->store(qMax(level->load(), peak));
     }
-    result.error = peak < 60 ? "Слишком тихо. Включите музыку и попробуйте ещё раз." : "";
+    result.error = result.pcm.isEmpty() ? "Нет сигнала на выбранном выходе" : "";
     return result;
 }
 
@@ -100,8 +104,42 @@ static QByteArray microphonePcm(const QByteArray &recording, const QAudioFormat 
     return pcm;
 }
 
+static int pcmPeak(QByteArrayView pcm) {
+    int peak = 0;
+    for (qsizetype i = 0; i + 1 < pcm.size(); i += 2)
+        peak = qMax(peak, qAbs(int(qFromLittleEndian<qint16>(pcm.data() + i))));
+    return peak;
+}
+void Engine::setupCapture() {
+    auto devices = new QMediaDevices(this);
+    auto options = [](const QList<QAudioDevice> &list) {
+        List result;
+        for (const auto &device : list) {
+            Map item{{"name", device.description()}, {"id", QString::fromLatin1(device.id().toBase64())}};
+            if (device.isDefault())
+                result.prepend(item);
+            else
+                result.append(item);
+        }
+        return result;
+    };
+    auto updateInputs = [this, options] { SET(microphones, options(QMediaDevices::audioInputs())); };
+    auto updateOutputs = [this, options] { SET(outputs, options(QMediaDevices::audioOutputs())); };
+    connect(devices, &QMediaDevices::audioInputsChanged, this, updateInputs);
+    connect(devices, &QMediaDevices::audioOutputsChanged, this, updateOutputs);
+    updateInputs();
+    updateOutputs();
+    connect(&meter, &QTimer::timeout, this, [this] {
+        SET(signalLevel, std::sqrt(capturePeak->exchange(0) / 32768.));
+    });
+}
 void Engine::cancel() {
     ++recToken;
+    meter.stop();
+    SET(signalLevel, 0.);
+    SET(captureDevice, QString());
+    fragmentUrl.clear();
+    firstFailure.clear();
     timeout.stop();
     if (stopCapture)
         *stopCapture = true;
@@ -128,8 +166,7 @@ void Engine::cancel() {
         decoder->deleteLater();
         decoder = nullptr;
     }
-    buffer.close();
-    buffer.setData({});
+    recording.clear();
     SET(busy, false);
     SET(status, QString("Выберите источник звука"));
 }
@@ -140,21 +177,19 @@ void Engine::finish(QString text) {
 void Engine::retryFragment(int seconds) {
     if (busy || !canRetry || seconds < 0 || seconds > 86400)
         return;
-    retrying = true;
-    fragmentMs = seconds * 1000;
-    recognize(lastMode, lastInput);
-    retrying = false;
+    recognize(lastMode, lastInput, seconds);
 }
 
-void Engine::recognize(QString mode, QString input) {
+void Engine::recognize(QString mode, QString input, int seconds) {
     if (busy)
         return;
     cancel();
-    if (!retrying)
-        fragmentMs = mode == "current" ? qMax(0, qMin(position, duration - 10000)) : 0;
+    fragmentMs = seconds >= 0 ? qMin(seconds, 86400) * 1000 :
+                 mode == "current" ? qMax(0, qMin(position, duration - 10000)) : 0;
     lastMode = mode;
     lastInput = input;
-    SET(canRetry, mode == "file" || mode == "url");
+    fragmentLength = mode == "current" ? duration : 0;
+    SET(canRetry, mode == "file" || mode == "url" || mode == "current");
     int token = recToken;
     SET(busy, true);
     SET(match, Map{});
@@ -195,10 +230,14 @@ void Engine::recognize(QString mode, QString input) {
                             return;
                         if (t.contains("track"))
                             t = t.value("track").toMap();
-                        if (!err.isEmpty() || str(t).isEmpty() || str(t, "kind") != "track")
+                        if (!err.isEmpty())
+                            finish(err);
+                        else if (str(t).isEmpty() || str(t, "kind") != "track")
                             finish("Не удалось найти трек по ссылке");
-                        else
+                        else {
+                            fragmentLength = t.value("duration").toLongLong();
                             stream(t, resolved);
+                        }
                     });
         } else if (QString("mp3 mp4 mov m4a aac wav ogg oga flac opus mkv webm m3u8 m4v")
                        .split(' ')
@@ -206,25 +245,38 @@ void Engine::recognize(QString mode, QString input) {
             decode(u);
         else
             runHelper("resolve", u.toEncoded());
-    } else if (mode == "desktop") {
-        SET(status, QString("Слушаем системный звук · 10 секунд"));
-        auto watcher = new QFutureWatcher<Capture>(this);
-        connect(watcher, &QFutureWatcher<Capture>::finished, this, [this, watcher, token] {
-            auto r = watcher->result();
-            watcher->deleteLater();
-            if (token != recToken)
-                return;
-            if (!r.error.isEmpty())
-                finish(r.error);
-            else
-                identify(r.pcm, r.rate);
-        });
-        stopCapture = std::make_shared<std::atomic_bool>(false);
-        watcher->setFuture(QtConcurrent::run(loopback, stopCapture));
-    } else if (mode == "mic") {
-        auto device = QMediaDevices::defaultAudioInput();
+    } else if (mode == "desktop" || mode == "mic") {
+        const bool desktop = mode == "desktop";
+        const auto devices = desktop ? QMediaDevices::audioOutputs() : QMediaDevices::audioInputs();
+        const auto selected = QByteArray::fromBase64(input.toLatin1());
+        QAudioDevice device;
+        for (const auto &candidate : devices)
+            if (input.isEmpty() ? candidate.isDefault() : candidate.id() == selected) {
+                device = candidate;
+                break;
+            }
         if (device.isNull()) {
-            finish("Микрофон не найден");
+            finish(desktop ? "Выход Windows недоступен" : "Микрофон не найден");
+            return;
+        }
+        SET(captureDevice, device.description());
+        capturePeak = std::make_shared<std::atomic_int>(0);
+        meter.start(80);
+        if (desktop) {
+            SET(status, QString("Слушаем системный звук · 10 секунд"));
+            auto watcher = new QFutureWatcher<Capture>(this);
+            connect(watcher, &QFutureWatcher<Capture>::finished, this, [this, watcher, token] {
+                auto r = watcher->result();
+                watcher->deleteLater();
+                if (token != recToken)
+                    return;
+                if (!r.error.isEmpty())
+                    finish(r.error);
+                else
+                    identify(r.pcm, r.rate);
+            });
+            stopCapture = std::make_shared<std::atomic_bool>(false);
+            watcher->setFuture(QtConcurrent::run(loopback, stopCapture, QString::fromUtf8(device.id()), capturePeak));
             return;
         }
         auto format = device.preferredFormat();
@@ -236,12 +288,18 @@ void Engine::recognize(QString mode, QString input) {
             return;
         }
         mic = new QAudioSource(device, format, this);
-        buffer.open(QIODevice::WriteOnly);
-        mic->start(&buffer);
-        if (mic->error() != QtAudio::NoError || mic->state() == QtAudio::StoppedState) {
+        auto source = mic->start();
+        if (!source || mic->error() != QtAudio::NoError || mic->state() == QtAudio::StoppedState) {
             finish("Нет доступа к микрофону");
             return;
         }
+        connect(source, &QIODevice::readyRead, this, [this, source, token, format] {
+            if (token != recToken || !mic)
+                return;
+            const auto chunk = source->readAll();
+            recording += chunk;
+            capturePeak->store(qMax(capturePeak->load(), pcmPeak(microphonePcm(chunk, format))));
+        });
         connect(mic, &QAudioSource::stateChanged, this, [this, token](QtAudio::State state) {
             if (token == recToken && mic && state == QtAudio::StoppedState)
                 finish("Запись прервана. Проверьте подключение микрофона.");
@@ -257,15 +315,29 @@ void Engine::recognize(QString mode, QString input) {
             mic->stop();
             mic->deleteLater();
             mic = nullptr;
-            buffer.close();
-            auto pcm = microphonePcm(buffer.data(), format);
-            buffer.setData({});
+            auto pcm = microphonePcm(recording, format);
+            recording.clear();
             identify(pcm, format.sampleRate(), format.channelCount());
         });
     } else
         finish("Неизвестный источник");
 }
+void Engine::tryAnother(QString reason) {
+    if (!fragmentUrl.isEmpty() && firstFailure.isEmpty()) {
+        int next = fragmentMs + 10000;
+        if (fragmentLength && next + 1000 > fragmentLength)
+            next = fragmentMs >= 10000 ? fragmentMs - 10000 : -1;
+        if (next >= 0) {
+            firstFailure = reason;
+            fragmentMs = next;
+            decode(fragmentUrl);
+            return;
+        }
+    }
+    finish(reason);
+}
 void Engine::decode(QUrl url, bool checked) {
+    fragmentUrl = url;
     if (fragmentMs > 0) {
         SET(status, QString("Читаем 10 секунд с отметки %1 с…").arg(fragmentMs / 1000));
         timeout.start(45000);
@@ -287,7 +359,7 @@ void Engine::decode(QUrl url, bool checked) {
         }
         const bool sliced = !clipped.isEmpty();
         // Trim within the segment in decoded mono PCM. Seeking again can stall Qt's HLS demuxer.
-        int skip = sliced ? int(qint64(qMax(0, fragmentMs-offset))*44100/1000)*2 : 0;
+        int skip = sliced ? int(qint64(qMax(0, fragmentMs-offset))*44100/1000) : 0;
         auto player = new QMediaPlayer(this);
         fragmentPlayer = player;
         QAudioFormat format;
@@ -309,10 +381,11 @@ void Engine::decode(QUrl url, bool checked) {
                 [this, player, token, data, done, skip](const QAudioBuffer &b) mutable {
             if (recToken != token || fragmentPlayer != player || !b.isValid())
                 return;
-            int trim = qMin(skip, int(b.byteCount()));
+            int trim = qMin(skip, int(b.frameCount()));
             skip -= trim;
-            data->append(b.constData<char>()+trim, qMin(882000 - int(data->size()), int(b.byteCount())-trim));
-            if (data->size() >= 882000)
+            const auto frames = qMin(441000 - int(data->size()/2), int(b.frameCount()) - trim);
+            data->append(b.constData<char>() + trim * 2, frames * 2);
+            if (data->size()/2 >= 441000)
                 done();
         });
         connect(player, &QMediaPlayer::mediaStatusChanged, this, [this, player, token, done, sliced](auto state) {
@@ -322,17 +395,20 @@ void Engine::decode(QUrl url, bool checked) {
                 done();
             else if (state == QMediaPlayer::LoadedMedia) {
                 if (sliced) { player->play(); return; }
+                if (player->duration() > 0)
+                    fragmentLength = player->duration();
                 if (!player->isSeekable() || (player->duration() && fragmentMs >= player->duration())) {
-                    finish("Отметка недоступна. Выберите более раннее время или системный звук.");
+                    finish(firstFailure.isEmpty() ? QString("Отметка недоступна. Выберите более раннее время.") : firstFailure);
                     return;
                 }
                 player->setPosition(fragmentMs);
                 player->play();
             }
         });
-        connect(player, &QMediaPlayer::errorOccurred, this, [this, token, player](auto, QString) {
+        connect(player, &QMediaPlayer::errorOccurred, this, [this, token, player](auto error, QString) {
             if (recToken == token && fragmentPlayer == player)
-                finish("Не удалось прочитать фрагмент. Попробуйте системный звук.");
+                finish(error == QMediaPlayer::NetworkError || (!fragmentUrl.isLocalFile() && error == QMediaPlayer::ResourceError)
+                       ? "Ошибка сети при чтении фрагмента" : "Не удалось прочитать фрагмент");
         });
         if (sliced) {
             auto device = new QBuffer(player);
@@ -355,6 +431,10 @@ void Engine::decode(QUrl url, bool checked) {
     auto done = [this, data, active] {
         if (!active())
             return;
+        if (data->size() / 2 < 441000)
+            fragmentLength = data->size() / 2 * 1000 / 44100;
+        else if (decoder->duration() > 0)
+            fragmentLength = decoder->duration();
         decoder->disconnect(this);
         decoder->stop();
         decoder->deleteLater();
@@ -366,14 +446,15 @@ void Engine::decode(QUrl url, bool checked) {
             return;
         auto b = decoder->read();
         if (b.isValid())
-            data->append(b.constData<char>(), qMin(882000 - int(data->size()), int(b.byteCount())));
-        if (data->size() >= 882000)
+            data->append(b.constData<char>(), 2 * qMin(441000 - int(data->size()/2), int(b.frameCount())));
+        if (data->size()/2 >= 441000)
             done();
     });
     connect(decoder, &QAudioDecoder::finished, this, done);
     connect(decoder, qOverload<QAudioDecoder::Error>(&QAudioDecoder::error), this, [this, active](auto error) {
         if (active() && error != QAudioDecoder::NoError)
-            finish("Не удалось прочитать аудио. Попробуйте «Системный звук».");
+            finish(!fragmentUrl.isLocalFile() && error == QAudioDecoder::ResourceError
+                   ? "Ошибка сети при чтении аудио" : "Не удалось прочитать аудио");
     });
     decoder->setAudioFormat(f);
     if (active())
@@ -382,16 +463,17 @@ void Engine::decode(QUrl url, bool checked) {
         decoder->start();
 }
 void Engine::identify(QByteArray pcm, int rate, int channels) {
-    if (rate <= 0 || channels <= 0 || pcm.size() < rate * channels) {
-        finish("Слишком короткий фрагмент");
+    meter.stop();
+    SET(signalLevel, 0.);
+    const auto frames = channels > 0 ? pcm.size() / (qsizetype(2) * channels) : 0;
+    if (rate <= 0 || frames < rate) {
+        finish(firstFailure.isEmpty() ? QString("Слишком короткий фрагмент") : firstFailure);
         return;
     }
-    pcm.truncate(qMin(pcm.size(), qsizetype(rate) * channels * 20));
-    int peak = 0;
-    for (qsizetype i = 0; i + 1 < pcm.size(); i += 2)
-        peak = qMax(peak, qAbs(int(qFromLittleEndian<qint16>(pcm.constData() + i))));
+    pcm.truncate(qMin(frames, qsizetype(rate) * 10) * channels * 2);
+    const int peak = pcmPeak(pcm);
     if (peak < 60) {
-        finish("Слишком тихо. Выберите другой фрагмент.");
+        tryAnother("Слишком тихо. Нет сигнала в записи.");
         return;
     }
     if (peak < 8192) {
@@ -465,14 +547,16 @@ void Engine::launchHelper(QString mode, QByteArray payload) {
         if (active())
             finish("Помощник распознавания недоступен. Проверьте папку Recognizer.");
     });
-    connect(p, &QProcess::finished, this, [this, p, mode, active](int, QProcess::ExitStatus) {
+    connect(p, &QProcess::finished, this, [this, p, mode, active](int code, QProcess::ExitStatus exit) {
         if (!active())
             return;
         auto result = QJsonDocument::fromJson(p->readAllStandardOutput().trimmed().split('\n').last());
         helper = nullptr;
         p->deleteLater();
-        if (!result.isObject() || result.object().contains("error")) {
-            finish(mode == "identify" ? "Сервис недоступен. Повторите позже." : "Не удалось получить звук по ссылке.");
+        if (code || exit != QProcess::NormalExit || !result.isObject() || result.object().contains("error")) {
+            const auto error = result.object().value("error").toString();
+            finish(error == "network" ? "Ошибка сети. Проверьте подключение" :
+                   error == "source" ? "Не удалось получить звук по ссылке" : "Сбой помощника распознавания");
             return;
         }
         Map data = result.toVariant().toMap();
@@ -481,22 +565,27 @@ void Engine::launchHelper(QString mode, QByteArray payload) {
             if (!streamUrl.isValid() || streamUrl.host().isEmpty() || !streamUrl.userInfo().isEmpty() ||
                 (streamUrl.scheme() != "https" && streamUrl.scheme() != "http"))
                 finish("Недопустимый адрес аудиопотока");
-            else
+            else {
+                fragmentLength = qint64(data.value("duration").toDouble() * 1000);
                 decode(streamUrl);
+            }
             return;
         }
         if (data.isEmpty()) {
-            finish("Совпадений нет. Попробуйте другой фрагмент.");
+            tryAnother("Совпадений нет. Попробуйте другой фрагмент.");
             return;
         }
-        finish("Похоже, это ваш трек");
+        finish("Результат Shazam");
         SET(match, data);
         int token = recToken;
         auto query = str(data, "title") + " " + str(data, "artist");
         request("/search/tracks", {{"q", QUrl::toPercentEncoding(query)}, {"limit", "20"}},
-                [this, token](Map raw, QString) {
-                    if (token == recToken)
-                        SET(found, tracks(raw));
+                [this, token](Map raw, QString error) {
+                    if (token != recToken)
+                        return;
+                    SET(found, Music::variants(match, tracks(raw)));
+                    if (!error.isEmpty())
+                        SET(status, QString("Shazam определил трек. Ошибка сети SoundCloud"));
                 });
     });
     p->start(QCoreApplication::applicationDirPath() + "/Recognizer/Recognizer.exe", {mode});

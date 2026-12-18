@@ -39,8 +39,10 @@ static int verifyPresence(Engine &engine, QGuiApplication &app) {
                         engine.current["artwork"] = "https://i1.sndcdn.com/demo.jpg";
                     }
 
-                    engine.playing = true;
-                    emit engine.playingChanged();
+                    QTimer::singleShot(650, &engine, [&engine] {
+                        engine.playing = true;
+                        emit engine.playingChanged();
+                    });
                 } else if (step == 2 || step == 4 || step == 5 || step == 6) {
                     const auto item = activity.toObject();
                     const auto times = item["timestamps"].toObject();

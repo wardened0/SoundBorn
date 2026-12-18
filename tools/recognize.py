@@ -19,7 +19,7 @@ def resolve(url):
         direct = (info or {}).get("url", "")
         if urlparse(direct).scheme not in ("http", "https"):
             raise ValueError("Нет доступного аудиопотока")
-        return {"stream": direct}
+        return {"stream": direct, "duration": info.get("duration") or 0}
 
 
 async def identify(wav):
@@ -40,10 +40,27 @@ async def identify(wav):
                 artwork=(track.get("images") or {}).get("coverart",""), url=track.get("url",""))
 
 
+def failure(exc):
+    from aiohttp import ClientError
+    from shazamio.exceptions import BadContentType, BadResponseStatus
+    from yt_dlp.utils import DownloadError
+    if isinstance(exc, (TimeoutError, ConnectionError, ClientError, BadResponseStatus, BadContentType)):
+        return "network"
+    if isinstance(exc, DownloadError):
+        message = str(exc).lower()
+        if any(s in message for s in ("timed out", "connection", "getaddrinfo", "http error",
+                                       "resolve host", "network", "dns", "name resolution")):
+            return "network"
+        return "source"
+    if isinstance(exc, ValueError) and sys.argv[1] == "resolve":
+        return "source"
+    return "helper"
+
+
 if __name__ == "__main__":
     try:
         data = sys.stdin.buffer.read()
         result = resolve(data.decode("utf8")) if sys.argv[1] == "resolve" else asyncio.run(identify(data))
     except Exception as exc:
-        result = {"error": str(exc)[:300] or "Сервис недоступен"}
+        result = {"error": failure(exc)}
     print(json.dumps(result, ensure_ascii=True), flush=True)

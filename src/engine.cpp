@@ -43,12 +43,12 @@ Engine::Engine(QString path, QString legacy, bool off) : dir(path), offline(off)
     if (first && QFile::exists(legacy)) {
         QFile f(legacy);
         if (!f.open(QIODevice::ReadOnly)) {
-            error = "Не удалось открыть библиотеку MYAPP";
+            error = "Не удалось открыть прежнюю библиотеку SoundBorn";
             return;
         }
         auto doc = QJsonDocument::fromJson(f.readAll());
         if (!doc.isObject()) {
-            error = "Файл MYAPP повреждён. Исходная библиотека не изменена.";
+            error = "Файл прежней библиотеки повреждён. Исходная библиотека не изменена.";
             return;
         }
         data = doc.toVariant().toMap();
@@ -66,6 +66,12 @@ Engine::Engine(QString path, QString legacy, bool off) : dir(path), offline(off)
         recent << it.toMap().value("track", it);
     volume = qBound(0., data.value("volume", 0.75).toDouble(), 1.);
     index = -1;
+    connect(this, &Engine::shuffleChanged, this, [this] {
+        played.clear();
+        if (!current.isEmpty())
+            played.insert(str(current));
+        prefetchWave();
+    });
     saver.setSingleShot(true);
     connect(&saver, &QTimer::timeout, this, &Engine::flush);
     refresh.setSingleShot(true);
@@ -82,7 +88,11 @@ Engine::Engine(QString path, QString legacy, bool off) : dir(path), offline(off)
     if (auth.open(QIODevice::ReadOnly))
         client = QString::fromLatin1(auth.readAll()).trimmed();
     timeout.setSingleShot(true);
-    connect(&timeout, &QTimer::timeout, this, [this] { finish("Время ожидания истекло"); });
+    connect(&timeout, &QTimer::timeout, this, [this] {
+        finish(helper ? "Помощник распознавания не ответил" :
+               fragmentUrl.isLocalFile() ? "Не удалось прочитать файл" : "Ошибка сети. Время ожидания истекло");
+    });
+    setupCapture();
     status = "Выберите источник звука";
     setupIntegrations();
     setupAppearance();

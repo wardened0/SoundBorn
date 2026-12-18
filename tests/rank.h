@@ -1,7 +1,8 @@
 #pragma once
 #include "../src/ranking.h"
+#include "../src/playback.h"
 bool verifyPreview();
-static int verifyRank(Engine &engine) {
+int verifyRank(Engine &engine) {
     List history, likes, candidates;
     auto make = [](int i, QString genre) -> Map {
         return {{"id", i},
@@ -57,6 +58,14 @@ static int verifyRank(Engine &engine) {
     auto remix = full;
     remix["id"] = 423;
     remix["title"] = "Intro (Remix)";
+    auto cover = full;
+    cover["title"] = "Intro (Cover)";
+    const auto versions = Music::variants(full, {cover, other, remix, full});
+    if (str(versions.first().toMap()) != "421" ||
+        std::count_if(versions.begin(), versions.end(), [](const QVariant &v) {
+            return v.toMap().value("exact").toBool();
+        }) != 1)
+        return 97;
     const auto unique = p.rank({preview, full, other, remix}, {{"420", 4.}}, 11, {}, false);
     if (unique.size() != 3 || locate(unique, preview) >= 0 || str(unique.first().toMap()) != "421")
         return 76;
@@ -73,6 +82,27 @@ static int verifyRank(Engine &engine) {
     if (Music::matches(make(100, "rock"), make(101, "pop")) ||
         !Music::matches(make(100, "Hip-Hop & Rap"), make(101, "rap")))
         return 81;
+    auto hidden = make(701, "jazz");
+    auto copy = hidden;
+    copy["id"] = 702;
+    auto filtered = Music::Profile::build(
+        {Map{{"track", hidden}, {"at", 3000000}, {"completed_at", 3000000}}},
+        {copy, make(703, "jazz")}, 7, 3000000, 1, {hidden});
+    if (filtered.seeds != QStringList{"703"} || filtered.artists.contains("band 701") ||
+        filtered.genres.value("jazz") != 2. || !filtered.rank({copy}, {}, 1).isEmpty())
+        return 90;
+    List strong;
+    for (int i = 1; i <= 8; ++i)
+        strong << make(i, "DnB");
+    const auto reserve = Music::Profile::build({}, strong, 7, 3000000, 5);
+    if (reserve.sources(1) != QStringList{"4", "5", "6"} ||
+        !Music::tags(Map{{"tag_list", "free prod 2025"}}).isEmpty() ||
+        Music::normalize("DrumBass") != Music::normalize("DnB"))
+        return 95;
+    preview["genre"] = "DnB";
+    if (reserve.rank({preview, make(42, "pop"), make(43, "DnB"), make(44, "")},
+                     {{"44", 4.}}, 4, {}, true, true).size() != 1)
+        return 96;
     List queue;
     for (int i = 0; i < 4; ++i) {
         auto track = make(900 + i, "rock");
@@ -80,11 +110,45 @@ static int verifyRank(Engine &engine) {
         queue << track;
     }
     engine.play(queue, 0);
+    engine.duration = 100000;
+    engine.loading = false;
+    engine.playing = true;
+    for (int i = 1; i <= 90; ++i)
+        emit engine.audio->progress(engine.sourceId, i * 1000);
+    engine.step(1);
+    if (engine.history.isEmpty() || engine.history.first().toMap().value("signal") != "completed")
+        return 91;
+    engine.duration = 100000;
+    engine.loading = false;
+    engine.playing = true;
+    emit engine.audio->progress(engine.sourceId, 1000);
+    engine.playbackUrl = QUrl("https://example.invalid/track.mp3");
+    engine.seek(90000);
+    engine.step(1);
+    if (engine.history.first().toMap().value("signal") != "skip")
+        return 92;
+    engine.play(queue, 0);
     engine.shuffle = true;
     engine.enqueue(queue.last().toMap(), true);
     engine.step(1);
     if (str(engine.current) != "903")
         return 82;
+    QSet<QString> visited{"900", "903"};
+    for (int i = 0; i < 2; ++i) {
+        engine.step(1);
+        visited.insert(str(engine.current));
+    }
+    if (visited.size() != 4)
+        return 93;
+    engine.shuffle = false;
+    engine.wave = List(400, queue.first());
+    engine.waveState = "error";
+    engine.offline = false;
+    engine.retryWave();
+    engine.offline = true;
+    ++engine.waveToken;
+    if (engine.waveState != "loading" || engine.wave.size() != 400)
+        return 94;
     if (!engine.verifyWaveQueue(queue))
         return 87;
     engine.dislike(queue.last().toMap());
@@ -94,6 +158,9 @@ static int verifyRank(Engine &engine) {
     engine.findSimilar(queue.first().toMap(), true);
     if (engine.similar.size() != 3 || engine.sameFolder.size() != 3)
         return 89;
+    engine.identify(QByteArray(44100 * 3, 0), 44100, 2);
+    if (!engine.status.startsWith("Слишком короткий"))
+        return 98;
     qInfo() << "probe top-10 matching tracks" << relevant << "feedback, duplicates, previews, local similarity and priority queue OK";
     return 0;
 }

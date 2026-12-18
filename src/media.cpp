@@ -228,7 +228,7 @@ void Engine::skipUnavailable(QString message) {
     if (autoSkips > 0 && (!playNext.isEmpty() || !playable.isEmpty())) {
         --autoSkips;
         emit notice("Трек недоступен. Пропускаем…");
-        const int row = playable.isEmpty() ? -1 : playable[shuffle ? QRandomGenerator::global()->bounded(int(playable.size())) : 0];
+        const int row = playable.isEmpty() ? -1 : shuffle ? shuffledRow(playable) : playable.first();
         const int token = playToken;
         QTimer::singleShot(0, this, [this, token, row] {
             if (token != playToken)
@@ -257,6 +257,7 @@ void Engine::play(List items, int row) {
     if (row < 0 || row >= items.size())
         return;
     waveQueue = false;
+    played.clear();
     SET(playNext, List{});
     queue = items;
     emit queueChanged();
@@ -267,6 +268,7 @@ void Engine::playWave(int row) {
         return;
     play(wave, row);
     waveQueue = true;
+    prefetchWave();
 }
 void Engine::jump(int row) {
     autoSkips = 0;
@@ -279,11 +281,15 @@ void Engine::selectTrack(int row) {
     finishListening(false);
     SET(index, row);
     SET(current, queue[row].toMap());
+    if (!shuffle)
+        played.clear();
+    played.insert(str(current));
     retried = false;
     started = false;
     listened = 0;
     SET(wantPlay, true);
     startTrack();
+    prefetchWave();
 }
 void Engine::startTrack(int resumeAt) {
     if (!audio)
@@ -363,9 +369,38 @@ void Engine::toggle() {
     }
 }
 void Engine::step(int direction) {
+    if (direction > 0 && duration > 0 && qint64(listened) * 5 >= qint64(duration) * 4)
+        finishListening(true);
     autoSkips = 0;
     unavailable.clear();
     advance(direction);
+}
+QList<int> Engine::unplayedRows() const {
+    QList<int> rows;
+    QSet<QString> seen = played;
+    for (int i = 0; i < queue.size(); ++i) {
+        const auto id = str(queue.at(i).toMap());
+        if (!seen.contains(id)) {
+            rows << i;
+            seen.insert(id);
+        }
+    }
+    return rows;
+}
+int Engine::shuffledRow(const QList<int> &rows) {
+    auto options = unplayedRows();
+    options.removeIf([this](int i) { return unavailable.contains(str(queue.at(i).toMap())); });
+    if (options.isEmpty()) {
+        played = {str(current)};
+        for (int i : rows)
+            if (str(queue.at(i).toMap()) != str(current))
+                options << i;
+    }
+    return options.isEmpty() ? rows.first() : options.at(QRandomGenerator::global()->bounded(int(options.size())));
+}
+void Engine::prefetchWave() {
+    if (waveQueue && waveState == "ready" && (shuffle ? unplayedRows().size() : queue.size() - index - 1) <= 2)
+        appendWave();
 }
 void Engine::advance(int direction) {
     if (direction > 0 && !playNext.isEmpty()) {
@@ -387,8 +422,13 @@ void Engine::advance(int direction) {
         return;
     }
     int row = (index + n + direction) % n;
-    if (direction > 0 && shuffle && n > 1)
-        row = (index + 1 + QRandomGenerator::global()->bounded(n - 1)) % n;
+    if (direction > 0 && shuffle && n > 1) {
+        QList<int> rows;
+        for (int i = 0; i < n; ++i)
+            if (i != index)
+                rows << i;
+        row = shuffledRow(rows);
+    }
     selectTrack(row);
 }
 void Engine::cachePlaylist(QUrl u) {

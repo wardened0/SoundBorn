@@ -26,6 +26,8 @@ class Engine : public QObject {
     FIELD(List, trends)
     FIELD(List, wave)
     FIELD(QString, waveState)
+    FIELD(bool, browsingWave)
+    FIELD(bool, scrollingWave)
     FIELD(List, sameFolder)
     FIELD(bool, needsTaste)
     FIELD(List, relatedTrends)
@@ -48,11 +50,16 @@ class Engine : public QObject {
     Q_INVOKABLE void resetGroup(QStringList keys);
     Q_INVOKABLE void pickPixel(QString key);
     FIELD(bool, canRetry)
+    FIELD(List, microphones)
+    FIELD(List, outputs)
+    FIELD(double, signalLevel)
+    FIELD(QString, captureDevice)
     Q_SIGNAL void updateAvailable();
     Q_INVOKABLE void checkUpdates();
     void readRelease(const QJsonObject &data);
     Q_INVOKABLE void findSimilar(Map track, bool force = false);
     Q_INVOKABLE void appendWave();
+    Q_INVOKABLE void retryWave();
     Q_INVOKABLE void retryFragment(int seconds);
     FIELD(QString, reason)
     FIELD(QString, searchInfo)
@@ -104,11 +111,12 @@ class Engine : public QObject {
     Q_INVOKABLE void step(int direction);
     Q_INVOKABLE void seek(int ms);
     Q_INVOKABLE void loudness(double v);
-    Q_INVOKABLE void recognize(QString mode, QString input);
+    Q_INVOKABLE void recognize(QString mode, QString input, int seconds = -1);
     Q_INVOKABLE void cancel();
     void flush();
     void record(QString signal);
 #ifdef SOUNDBORN_TESTS
+    friend int verifyRank(Engine &engine);
     bool verifyWaveQueue(const List &items);
 #endif
     void request(QString route, QUrlQuery params, Result callback, bool retry = true);
@@ -122,6 +130,7 @@ class Engine : public QObject {
     std::shared_ptr<WaveSession> session;
     QHash<QString,QPair<qint64,List>> relatedCache, similarCache;
     void fetchWave();
+    void showWave(List rows, List related);
     void saveWave();
     void related(QString id, bool force, Result done);
     void setupIntegrations();
@@ -131,7 +140,13 @@ class Engine : public QObject {
     QPointer<QNetworkReply> downloadReply;
     int similarToken = 0, fragmentMs = 0;
     QString lastMode, lastInput;
-    bool retrying = false;
+    QUrl fragmentUrl;
+    QString firstFailure;
+    qint64 fragmentLength = 0;
+    void tryAnother(QString reason);
+    void setupCapture();
+    QTimer meter;
+    std::shared_ptr<std::atomic_int> capturePeak;
     QSqlDatabase db;
     QTimer saver, refresh, timeout;
     QSet<QString> dirty;
@@ -139,6 +154,10 @@ class Engine : public QObject {
     List disliked;
     QSet<QString> unavailable;
     bool waveQueue = false;
+    QSet<QString> played;
+    QList<int> unplayedRows() const;
+    int shuffledRow(const QList<int> &rows);
+    void prefetchWave();
     int autoSkips = 0;
     void selectTrack(int row);
     void advance(int direction);
@@ -180,7 +199,7 @@ class Engine : public QObject {
     QPointer<QMediaPlayer> fragmentPlayer;
     QPointer<QAudioSource> mic;
     QPointer<QProcess> helper;
-    QBuffer buffer;
+    QByteArray recording;
     std::shared_ptr<std::atomic_bool> stopCapture;
     void decode(QUrl source, bool checked = false);
     void runHelper(QString mode, QByteArray payload);

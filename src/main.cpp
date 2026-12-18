@@ -204,7 +204,7 @@ int main(int argc, char **argv) {
     window->show();
 #ifdef SOUNDBORN_TESTS
     if (args.contains("--release-test")) {
-        app.setApplicationVersion("2.2.1");
+        app.setApplicationVersion("2.2.2");
         QObject::connect(&engine,&Engine::updateInfoChanged,&app,[&]{
             qInfo()<<"probe update"<<engine.updateInfo;
             if(engine.updateInfo=="verified") app.exit(0);
@@ -383,13 +383,15 @@ int main(int argc, char **argv) {
             QDataStream d(&wav, QIODevice::WriteOnly);
             d.setByteOrder(QDataStream::LittleEndian);
             d.writeRawData("RIFF", 4);
-            d << quint32(36 + 44100);
+            const int rate = page == 13 ? 22050 : 44100;
+            const int bytes = 88200;
+            d << quint32(36 + bytes);
             d.writeRawData("WAVEfmt ", 8);
-            d << quint32(16) << quint16(1) << quint16(1) << quint32(22050) << quint32(44100) << quint16(2)
+            d << quint32(16) << quint16(1) << quint16(1) << quint32(rate) << quint32(rate * 2) << quint16(2)
               << quint16(16);
             d.writeRawData("data", 4);
-            d << quint32(44100);
-            wav += QByteArray(44100, 0);
+            d << quint32(bytes);
+            wav += QByteArray(bytes, 0);
             QFile f(root + "/Тест — Demo.wav");
             if (!f.open(QIODevice::WriteOnly))
                 return 10;
