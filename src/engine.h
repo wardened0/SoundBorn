@@ -9,6 +9,8 @@ using Map = QVariantMap;
 using List = QVariantList;
 using Result = std::function<void(Map, QString)>;
 using Stream = std::function<void(QUrl, QString)>;
+bool verifyRecognizer();
+bool verifyRecognizer();
 class Playback;
 struct WaveSession;
 struct TrackPage;

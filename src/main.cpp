@@ -358,6 +358,8 @@ int main(int argc, char **argv) {
             if (engine.position > 500 && engine.wave.size() && engine.trends.size() &&
                 engine.results.size() == 80 && engine.found.size() && engine.recent.size() &&
                 !engine.similar.isEmpty() && locate(engine.similar, engine.likes.first().toMap()) < 0) {
+                qInfo() << "probe youtube" << std::count_if(engine.results.cbegin(), engine.results.cend(),
+                    [](const QVariant &v) { return str(v.toMap(), "provider") == "YouTube"; });
                 window->grabWindow().save("test-online.png");
                 app.exit(0);
             }

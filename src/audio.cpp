@@ -506,7 +506,7 @@ void Engine::identify(QByteArray pcm, int rate, int channels) {
     wav += pcm;
     runHelper("identify", wav);
 }
-static bool verifyRecognizer() {
+bool verifyRecognizer() {
     QFile manifest(":/assets/recognizer.sha256");
     if (!manifest.open(QIODevice::ReadOnly))
         return false;

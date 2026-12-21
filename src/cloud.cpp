@@ -4,6 +4,8 @@
 #include "playback.h"
 #endif
 #include <QDesktopServices>
+#include <QProcess>
+#include <QFutureWatcher>
 #include <cmath>
 #include <QtConcurrent>
 
@@ -431,6 +433,8 @@ void Engine::startPage(QString kind, QString key, bool force) {
         if (kind == "trends")
             p->genre = Music::normalize(term);
         p->sources.append(TrackPage::Source{"/search/tracks", term});
+        if (kind == "search")
+            p->sources.append(TrackPage::Source{"/youtube/search", term});
     }
     pages[kind] = p;
     pageState(kind, "loading");
@@ -457,7 +461,8 @@ void Engine::playPage(QString kind, int row) {
 
 void Engine::openOriginal(Map track) {
     QUrl u(str(track, "permalink"));
-    if (u.scheme() == "https" && (u.host() == "soundcloud.com" || u.host().endsWith(".soundcloud.com")))
+    if (u.scheme() == "https" && (u.host() == "soundcloud.com" || u.host().endsWith(".soundcloud.com") ||
+        u.host() == "youtu.be" || u.host() == "youtube.com" || u.host().endsWith(".youtube.com")))
         QDesktopServices::openUrl(u);
     else
         emit notice("Нет ссылки на оригинал");
@@ -490,6 +495,57 @@ void Engine::fillPage(QString kind) {
     }
     const auto src = p->sources.first();
     ++p->requests;
+    if (src.route == "/youtube/search") {
+        p->sources.removeFirst();
+#ifdef SOUNDBORN_TESTS
+        if (fixture) {
+            fixture(src.route, QUrlQuery{{"q", QUrl::toPercentEncoding(src.query)}},
+                    [this, p, kind](Map data, QString error) {
+                if (pages.value(kind) != p)
+                    return;
+                if (!error.isEmpty()) {
+                    pageState(kind, p->rows.isEmpty() ? "error" : "end", p->rows.isEmpty() ? error : QString{});
+                    return;
+                }
+                p->collect(tracks(data));
+                fillPage(kind);
+            });
+            return;
+        }
+#endif
+        auto watcher = new QFutureWatcher<bool>(this);
+        connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher, p, kind, query = src.query] {
+            const bool valid = watcher->result();
+            watcher->deleteLater();
+            if (pages.value(kind) != p) return;
+            if (!valid) { pageState(kind, p->rows.isEmpty() ? "error" : "end", p->rows.isEmpty() ? "Помощник поиска не прошёл проверку" : QString{}); return; }
+            auto process = new QProcess(this);
+            process->setWorkingDirectory(QCoreApplication::applicationDirPath() + "/Recognizer");
+            QTimer::singleShot(30000, process, [process] { if (process->state() != QProcess::NotRunning) process->kill(); });
+            connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+                    [this, process, p, kind](int code, QProcess::ExitStatus exit) {
+                const auto bytes = process->readAllStandardOutput(); process->deleteLater();
+                if (pages.value(kind) != p) return;
+                List rows;
+                if (code == 0 && exit == QProcess::NormalExit) {
+                    for (const auto &v : QJsonDocument::fromJson(bytes).array()) {
+                        const auto t = v.toObject(); const QUrl url(t.value("url").toString()); const auto id = t.value("id").toString();
+                        if (id.isEmpty() || url.scheme() != "https" ||
+                            (url.host() != "youtube.com" && url.host() != "www.youtube.com" && url.host() != "youtu.be")) continue;
+                        rows << Map{{"id", "youtube:" + id}, {"title", t.value("title").toString()},
+                            {"artist", t.value("artist").toString()}, {"duration", t.value("duration").toInt() * 1000},
+                            {"artwork", t.value("artwork").toString()}, {"permalink", url.toString()},
+                            {"provider", "YouTube"}, {"unsupported", true}};
+                    }
+                }
+                p->collect(rows); fillPage(kind);
+            });
+            process->start(QCoreApplication::applicationDirPath() + "/Recognizer/Recognizer.exe", {"search"});
+            if (process->waitForStarted(2000)) { process->write(query.toUtf8()); process->closeWriteChannel(); }
+            else { process->deleteLater(); if (pages.value(kind) == p) pageState(kind, p->rows.isEmpty() ? "error" : "end", p->rows.isEmpty() ? "Не удалось запустить помощник поиска" : QString{}); }
+        });
+        watcher->setFuture(QtConcurrent::run(verifyRecognizer)); return;
+    }
     QUrlQuery q{{"limit", "40"}, {"linked_partitioning", "1"}};
     if (src.offset)
         q.addQueryItem("offset", QString::number(src.offset));

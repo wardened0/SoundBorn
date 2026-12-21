@@ -1139,7 +1139,7 @@ ApplicationWindow {
                     readonly property bool over: hover.hovered
                     readonly property bool tile: list.cards
                     readonly property bool blocked: !!t.unsupported
-                    readonly property string badge: blocked ? "В SoundCloud" : t.policy === "SNIP" ? "Превью" : ""
+                    readonly property string badge: blocked ? (t.provider || "В SoundCloud") : t.policy === "SNIP" ? "Превью" : ""
                     width: list.cellWidth - 14
                     height: list.cellHeight - (tile ? 14 : 3)
                     radius: win.cfg.radius
@@ -1237,7 +1237,7 @@ ApplicationWindow {
                                 y: thumb.y + (thumb.height - height) / 2
                                 primary: true
                                 glyph: row.blocked ? "cloud" : row.active && win.showPause ? "pause" : "play"
-                                tip: row.blocked ? "Формат не поддерживается. Открыть в SoundCloud" : ""
+                                tip: row.blocked ? "Открыть источник" : ""
                                 onClicked: row.play()
                             }
                             Row {

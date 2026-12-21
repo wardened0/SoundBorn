@@ -22,6 +22,24 @@ def resolve(url):
         return {"stream": direct, "duration": info.get("duration") or 0}
 
 
+def search(query):
+    from yt_dlp import YoutubeDL
+    options = dict(quiet=True, no_warnings=True, noplaylist=True, playlistend=40,
+                   skip_download=True, socket_timeout=12, retries=1, extractor_retries=1,
+                   extract_flat=True, cachedir=False)
+    with YoutubeDL(options) as client:
+        info = client.extract_info("ytsearch40:" + query, download=False)
+    rows = []
+    for item in (info or {}).get("entries") or []:
+        if not item or not item.get("id"):
+            continue
+        url = item.get("webpage_url") or "https://www.youtube.com/watch?v=" + item["id"]
+        rows.append(dict(id=item["id"], title=item.get("title") or "", artist=item.get("channel") or item.get("uploader") or "YouTube",
+                         duration=item.get("duration") or 0, artwork=item.get("thumbnail") or "",
+                         url=url))
+    return rows
+
+
 async def identify(wav):
     from shazamio import Shazam
     client = Shazam()
@@ -60,7 +78,8 @@ def failure(exc):
 if __name__ == "__main__":
     try:
         data = sys.stdin.buffer.read()
-        result = resolve(data.decode("utf8")) if sys.argv[1] == "resolve" else asyncio.run(identify(data))
+        mode = sys.argv[1]
+        result = resolve(data.decode("utf8")) if mode == "resolve" else search(data.decode("utf8")) if mode == "search" else asyncio.run(identify(data))
     except Exception as exc:
         result = {"error": failure(exc)}
     print(json.dumps(result, ensure_ascii=True), flush=True)
