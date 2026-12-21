@@ -10,7 +10,6 @@ using List = QVariantList;
 using Result = std::function<void(Map, QString)>;
 using Stream = std::function<void(QUrl, QString)>;
 bool verifyRecognizer();
-bool verifyRecognizer();
 class Playback;
 struct WaveSession;
 struct TrackPage;
@@ -23,6 +22,8 @@ class Engine : public QObject {
     FIELD(Map, settings)
     FIELD(List, likes)
     FIELD(List, playlists)
+    FIELD(bool, playlistImporting)
+    FIELD(QString, playlistImportError)
     FIELD(List, local)
     FIELD(List, recent)
     FIELD(List, results)
@@ -101,6 +102,8 @@ class Engine : public QObject {
     Q_INVOKABLE void resetSettings();
     Q_INVOKABLE void like(Map track);
     Q_INVOKABLE void playlist(QString action, int row, QString name, Map track);
+    Q_INVOKABLE void importPlaylist(QString link);
+    Q_SIGNAL void playlistImported(int row);
     Q_INVOKABLE void removeLocal(Map track);
     Q_INVOKABLE void importFiles(List paths);
     Q_INVOKABLE void copy(QString text);

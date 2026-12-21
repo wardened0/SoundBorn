@@ -1,8 +1,10 @@
 """One-shot adapter. Only receives a user-selected URL or a 10-second WAV on stdin."""
 import asyncio
 import json
+import re
 import sys
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+from urllib.request import urlopen
 
 
 def resolve(url):
@@ -38,6 +40,51 @@ def search(query):
                          duration=item.get("duration") or 0, artwork=item.get("thumbnail") or "",
                          url=url))
     return rows
+
+
+def playlist(link):
+    source = urlparse(link)
+    if source.scheme != "https" or source.username or source.password:
+        raise ValueError("Invalid playlist URL")
+    if source.hostname in ("deezer.com", "www.deezer.com"):
+        match = re.fullmatch(r"/(?:[a-z]{2}/)?playlist/(\d{1,20})/?", source.path)
+        if not match:
+            raise ValueError("Invalid Deezer playlist")
+        endpoint = "https://api.deezer.com/playlist/" + match[1]
+
+        def fetch(path):
+            with urlopen(path, timeout=10) as response:
+                data = json.load(response)
+            if "error" in data:
+                raise ValueError("Deezer playlist unavailable")
+            return data
+
+        info = fetch(endpoint)
+        entries = []
+        for offset in range(0, min(info["nb_tracks"], 1000), 100):
+            page = fetch(f"{endpoint}/tracks?index={offset}&limit=100")
+            entries.extend(page["data"])
+            if not page.get("next"):
+                break
+        rows = [dict(id=str(item["id"]), title=item["title"], artist=item["artist"]["name"],
+                     duration=item.get("duration") or 0, artwork=item.get("album", {}).get("cover_medium", ""))
+                for item in entries if item.get("id") and item.get("title")]
+        return dict(provider="Deezer", title=info["title"], tracks=rows, limited=info["nb_tracks"] > 1000)
+
+    playlist_id = parse_qs(source.query).get("list", [""])[0]
+    if source.hostname not in ("youtube.com", "www.youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be") or not re.fullmatch(r"[A-Za-z0-9_-]{10,100}", playlist_id):
+        raise ValueError("Invalid YouTube playlist")
+    from yt_dlp import YoutubeDL
+    with YoutubeDL(dict(quiet=True, no_warnings=True, extract_flat=True, playlistend=1001,
+                        skip_download=True, socket_timeout=12, retries=1, cachedir=False)) as client:
+        info = client.extract_info("https://www.youtube.com/playlist?list=" + playlist_id, download=False)
+    entries = info.get("entries") or []
+    rows = [dict(id=item["id"], title=item["title"], artist=item.get("channel") or item.get("uploader") or "",
+                 duration=item.get("duration") or 0)
+            for item in entries[:1000] if item and item.get("title") and item.get("availability") not in
+            ("private", "needs_auth", "subscriber_only", "premium_only") and
+            re.fullmatch(r"[A-Za-z0-9_-]{11}", item.get("id") or "")]
+    return dict(provider="YouTube", title=info.get("title") or "", tracks=rows, limited=len(entries) > 1000)
 
 
 async def identify(wav):
@@ -79,7 +126,8 @@ if __name__ == "__main__":
     try:
         data = sys.stdin.buffer.read()
         mode = sys.argv[1]
-        result = resolve(data.decode("utf8")) if mode == "resolve" else search(data.decode("utf8")) if mode == "search" else asyncio.run(identify(data))
+        commands = {"resolve": resolve, "search": search, "playlist": playlist}
+        result = commands[mode](data.decode("utf8")) if mode in commands else asyncio.run(identify(data))
     except Exception as exc:
         result = {"error": failure(exc)}
     print(json.dumps(result, ensure_ascii=True), flush=True)

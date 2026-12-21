@@ -263,6 +263,31 @@ int main(int argc, char **argv) {
 #endif
     window->show();
 #ifdef SOUNDBORN_TESTS
+    if (args.contains("--verify") && args.value(args.indexOf("--verify") + 1) == "26") {
+        engine.importPlaylist("https://example.org/playlist");
+        if (engine.playlistImporting || engine.playlistImportError.isEmpty())
+            return 125;
+        const auto link = qEnvironmentVariable("SB_PLAYLIST_URL");
+        const auto provider = qEnvironmentVariable("SB_PLAYLIST_PROVIDER");
+        QObject::connect(&engine, &Engine::playlistImported, &app, [&](int row) {
+            engine.flush();
+            Engine reopened(root, {}, true);
+            const auto imported = reopened.playlists.value(row).toMap();
+            const auto rows = imported.value("tracks").toList();
+            qInfo() << "probe import" << provider << rows.size();
+            app.exit(!reopened.error.isEmpty() || rows.isEmpty() ||
+                     str(rows.first().toMap(), "provider") != provider ? 126 : 0);
+        });
+        QObject::connect(&engine, &Engine::playlistImportErrorChanged, &app, [&] {
+            if (!engine.playlistImportError.isEmpty()) {
+                qWarning() << engine.playlistImportError;
+                app.exit(127);
+            }
+        });
+        QTimer::singleShot(100000, &app, [&] { app.exit(128); });
+        engine.importPlaylist(link);
+        return app.exec();
+    }
     if (args.contains("--release-test")) {
         app.setApplicationVersion("2.2.3");
         QObject::connect(&engine,&Engine::updateInfoChanged,&app,[&]{

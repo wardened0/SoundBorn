@@ -805,6 +805,11 @@ ApplicationWindow {
                 }
                 Btn {
                     visible: win.page === 3 && win.pl === -1
+                    text: "Импорт по ссылке"
+                    onClicked: playlistImport.open()
+                }
+                Btn {
+                    visible: win.page === 3 && win.pl === -1
                     primary: true
                     glyph: "plus"
                     text: "Новый плейлист"
@@ -841,11 +846,11 @@ ApplicationWindow {
                     onClicked: win.b.resetGroup(win.groups[win.settingsPage])
                 }
                 Btn {
-                    visible: [2, 3, 4].includes(win.page) && win.rows.length > 0
+                    visible: [2, 3, 4].includes(win.page) && win.rows.some(t => !t.unsupported)
                     glyph: "play"
                     primary: true
                     text: "Слушать"
-                    onClicked: win.b.play(win.rows, 0)
+                    onClicked: win.b.play(win.rows, win.rows.findIndex(t => !t.unsupported))
                 }
             }
             RowLayout {
@@ -2317,10 +2322,9 @@ ApplicationWindow {
             onTriggered: win.b.removeLocal(win.chosen)
         }
         Option {
-            text: "Открыть в SoundCloud"
+            text: "Открыть оригинал"
             visible: !!win.chosen.permalink
-            onTriggered: if (/^https:\/\/([\w-]+\.)?soundcloud\.com\//.test(win.chosen.permalink))
-                Qt.openUrlExternally(win.chosen.permalink)
+            onTriggered: win.b.openOriginal(win.chosen)
         }
     }
     Popup {
@@ -2505,6 +2509,73 @@ ApplicationWindow {
             }
         }
     }
+    Popup {
+        id: playlistImport
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(490, win.width - 40)
+        height: importForm.implicitHeight + 44
+        padding: 22
+        modal: true
+        focus: true
+        closePolicy: win.b.playlistImporting ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        onOpened: playlistLink.forceActiveFocus()
+        background: Rectangle {
+            color: win.surface
+            radius: win.cfg.radius
+            border.color: win.line
+        }
+        Connections {
+            target: win.b
+            function onPlaylistImported(row) {
+                playlistLink.clear();
+                playlistImport.close();
+                win.go(3, row);
+            }
+        }
+        contentItem: ColumnLayout {
+            id: importForm
+            spacing: 12
+            Txt {
+                text: "Импорт плейлиста"
+                font.bold: true
+                font.pixelSize: 20
+            }
+            Txt {
+                text: "Публичная ссылка на YouTube, YouTube Music или Deezer"
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: win.muted
+            }
+            Input {
+                id: playlistLink
+                Layout.fillWidth: true
+                placeholderText: "Вставьте ссылку на плейлист"
+                enabled: !win.b.playlistImporting
+                onAccepted: if (text.trim()) win.b.importPlaylist(text)
+            }
+            Txt {
+                visible: text.length > 0
+                text: win.b.playlistImportError
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                Btn {
+                    text: "Закрыть"
+                    enabled: !win.b.playlistImporting
+                    onClicked: playlistImport.close()
+                }
+                Btn {
+                    primary: true
+                    text: win.b.playlistImporting ? "Импортируем…" : "Импортировать"
+                    enabled: !win.b.playlistImporting && playlistLink.text.trim().length > 0
+                    onClicked: win.b.importPlaylist(playlistLink.text)
+                }
+            }
+        }
+    }
+
     Popup {
         id: toast
         x: (win.width - width) / 2

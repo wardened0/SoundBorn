@@ -462,7 +462,8 @@ void Engine::playPage(QString kind, int row) {
 void Engine::openOriginal(Map track) {
     QUrl u(str(track, "permalink"));
     if (u.scheme() == "https" && (u.host() == "soundcloud.com" || u.host().endsWith(".soundcloud.com") ||
-        u.host() == "youtu.be" || u.host() == "youtube.com" || u.host().endsWith(".youtube.com")))
+        u.host() == "youtu.be" || u.host() == "youtube.com" || u.host().endsWith(".youtube.com") ||
+        u.host() == "www.deezer.com"))
         QDesktopServices::openUrl(u);
     else
         emit notice("Нет ссылки на оригинал");
