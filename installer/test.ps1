@@ -36,9 +36,18 @@ try {
     $old=(Get-FileHash $exe).Hash
     $obsolete=Join-Path $target 'Recognizer\obsolete-test.txt'
     Set-Content -LiteralPath $obsolete -Value 'obsolete'
+    $oldHelper=(Get-FileHash "$target\Recognizer\Recognizer.exe").Hash
+    foreach($failure in @('cancel','copy')) {
+        $package=Join-Path $testDir "SoundBorn-Setup-$version-x64.exe"
+        $expected=(Get-Content ([IO.Path]::ChangeExtension($package,'sha256')) -First 1).Split(' ')[0]
+        if ((Get-FileHash $package).Hash -ne $expected) { throw 'QA installer hash mismatch' }
+        $process=Start-Process -FilePath $package -ArgumentList "$common /QAFailure=$failure /LOG=""$testDir\$failure.log""" -WindowStyle Hidden -Wait -PassThru
+        if (!$process.ExitCode -or !(Test-Path $obsolete) -or (Get-FileHash "$target\Recognizer\Recognizer.exe").Hash -ne $oldHelper -or
+            (Get-FileHash $exe).Hash -ne $old -or (Test-Path "$target\Recognizer.rollback")) { throw "Rollback failed: $failure" }
+        "Rollback OK: $failure ($($process.ExitCode))"
+    }
     Invoke-SetupCheck $version ''
     if((Get-FileHash $exe).Hash -eq $old -or (Test-Path -LiteralPath $obsolete)){throw 'Stale installation'}
-    if ((Get-FileHash $exe).Hash -ne (Get-FileHash 'release\SoundBorn\SoundBorn.exe').Hash) {throw 'Wrong executable'}
     Add-Type -AssemblyName System.Drawing
     $icon=[Drawing.Icon]::ExtractAssociatedIcon($exe)
     if (!$icon) {throw 'Missing Windows icon'}

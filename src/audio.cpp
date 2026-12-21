@@ -177,10 +177,16 @@ void Engine::finish(QString text) {
 void Engine::retryFragment(int seconds) {
     if (busy || !canRetry || seconds < 0 || seconds > 86400)
         return;
-    recognize(lastMode, lastInput, seconds);
+    startRecognition(lastMode, lastInput, seconds, retryTrack);
 }
 
 void Engine::recognize(QString mode, QString input, int seconds) {
+    auto snapshot = current;
+    if (!snapshot.isEmpty() && duration > 0)
+        snapshot["duration"] = duration;
+    startRecognition(mode, input, seconds, snapshot);
+}
+void Engine::startRecognition(QString mode, QString input, int seconds, const Map &snapshot) {
     if (busy)
         return;
     cancel();
@@ -188,8 +194,12 @@ void Engine::recognize(QString mode, QString input, int seconds) {
                  mode == "current" ? qMax(0, qMin(position, duration - 10000)) : 0;
     lastMode = mode;
     lastInput = input;
-    fragmentLength = mode == "current" ? duration : 0;
-    SET(canRetry, mode == "file" || mode == "url" || mode == "current");
+    retryTrack = mode == "current" ? snapshot : Map{};
+    fragmentLength = retryTrack.value("duration").toLongLong();
+    SET(canRetry, mode == "file" || mode == "url" || !retryTrack.isEmpty());
+    const QUrl source(input);
+    SET(retrySource, mode == "current" ? str(retryTrack, "artist") + " — " + str(retryTrack, "title")
+                  : mode == "file" ? source.fileName() : mode == "url" ? source.host() + source.path() : QString());
     int token = recToken;
     SET(busy, true);
     SET(match, Map{});
@@ -205,11 +215,11 @@ void Engine::recognize(QString mode, QString input, int seconds) {
             decode(url);
     };
     if (mode == "current") {
-        if (current.isEmpty()) {
+        if (retryTrack.isEmpty()) {
             finish("Сначала включите трек");
             return;
         }
-        stream(current, resolved);
+        stream(retryTrack, resolved);
     } else if (mode == "file") {
         QUrl u(input);
         if (!u.isLocalFile()) {
@@ -326,7 +336,7 @@ void Engine::tryAnother(QString reason) {
     if (!fragmentUrl.isEmpty() && firstFailure.isEmpty()) {
         int next = fragmentMs + 10000;
         if (fragmentLength && next + 1000 > fragmentLength)
-            next = fragmentMs >= 10000 ? fragmentMs - 10000 : -1;
+            next = fragmentMs > 0 && fragmentLength >= 1000 ? qMax(0, fragmentMs - 10000) : -1;
         if (next >= 0) {
             firstFailure = reason;
             fragmentMs = next;
@@ -467,7 +477,7 @@ void Engine::identify(QByteArray pcm, int rate, int channels) {
     SET(signalLevel, 0.);
     const auto frames = channels > 0 ? pcm.size() / (qsizetype(2) * channels) : 0;
     if (rate <= 0 || frames < rate) {
-        finish(firstFailure.isEmpty() ? QString("Слишком короткий фрагмент") : firstFailure);
+        tryAnother(firstFailure.isEmpty() ? QString("Слишком короткий фрагмент") : firstFailure);
         return;
     }
     pcm.truncate(qMin(frames, qsizetype(rate) * 10) * channels * 2);
@@ -588,7 +598,12 @@ void Engine::launchHelper(QString mode, QByteArray payload) {
                         SET(status, QString("Shazam определил трек. Ошибка сети SoundCloud"));
                 });
     });
-    p->start(QCoreApplication::applicationDirPath() + "/Recognizer/Recognizer.exe", {mode});
+#ifdef SOUNDBORN_TESTS
+    if (property("testHelper").isValid())
+        p->start(QCoreApplication::applicationFilePath(), {"--stub-helper", property("testHelper").toString()});
+    else
+#endif
+        p->start(QCoreApplication::applicationDirPath() + "/Recognizer/Recognizer.exe", {mode});
     if (active())
         p->write(payload);
     if (active())

@@ -29,10 +29,10 @@ ApplicationWindow {
         {
             key: "graphite",
             name: "Графит",
-            bg: "#121212",
-            side: "#0d0d0d",
-            surface: "#1c1c1c",
-            fg: "#f5f5f5"
+            bg: "#12141b",
+            side: "#0e1016",
+            surface: "#1d202a",
+            fg: "#f6f7fb"
         },
         {
             key: "midnight",
@@ -69,7 +69,7 @@ ApplicationWindow {
     ]
     property var paletteEntry: themes.find(t => t.key === cfg.theme) || themes[0]
     property color accent: cfg.cover_accent && b.artworkColor ? b.artworkColor : cfg.accent
-    property color contrast: accent.r * 0.299 + accent.g * 0.587 + accent.b * 0.114 > 0.54 ? "#111111" : "#ffffff"
+    property color contrast: accent.r * 0.299 + accent.g * 0.587 + accent.b * 0.114 > 0.47 ? "#111111" : "#ffffff"
     property color bg: cfg.custom_bg || paletteEntry.bg
     property color side: cfg.custom_bg || paletteEntry.side
     property color surface: cfg.custom_surface || paletteEntry.surface
@@ -97,19 +97,20 @@ ApplicationWindow {
         return map;
     }
     property int trendMode: 0
+    property int recentLimit: 40
     property int previousPage: 0
     property var similarSeed: ({})
     property bool showSameFolder: false
     property var tasteDraft: []
     property string originalTitle
     property real previousScroll
-    property var rows: page === 8 ? (showSameFolder ? b.sameFolder : b.similar) : page === 0 ? (section === 0 ? b.wave : section === 1 ? (trendMode === 2 ? b.relatedTrends : b.trends) : b.recent) : page === 1 ? b.results : page === 2 ? b.likes : page === 3 ? (activeList.tracks || []) : page === 4 ? b.local : page === 7 ? b.queue : []
+    property var rows: page === 8 ? (showSameFolder ? b.sameFolder : b.similar) : page === 0 ? (section === 0 ? b.wave : section === 1 ? (trendMode === 2 ? b.relatedTrends : b.trends) : b.recent.slice(0, recentLimit)) : page === 1 ? b.results : page === 2 ? b.likes : page === 3 ? (activeList.tracks || []) : page === 4 ? b.local : page === 7 ? b.queue : []
 
     property var chosen: ({})
     property int editRow: -1
     property string editMode: ""
     property bool hasSong: song.id !== undefined
-    readonly property bool showPause: b.loading ? b.wantPlay : b.playing
+    readonly property bool showPause: b.waitingForWave || (b.loading ? b.wantPlay : b.playing)
     readonly property bool popupOpen: editor.visible || picker.visible || actions.visible || releasePopup.visible
     readonly property bool playbackShortcuts: !popupOpen && !(win.activeFocusItem instanceof TextInput)
     color: backdropActive ? win.tint(bg, 0.65) : bg
@@ -281,7 +282,7 @@ ApplicationWindow {
         anchors.fill: parent
         cache: true
         source: "image://icon/glow/" + win.accent.toString().slice(1)
-        opacity: win.cfg.decorations ? win.cfg.glow / 130 : 0
+        opacity: win.cfg.decorations ? win.cfg.glow / 240 : 0
     }
     component SmoothWheel: WheelHandler {
         id: wheel
@@ -356,6 +357,7 @@ ApplicationWindow {
         property bool flatBtn: false
         property bool onState: false
         property bool nav: false
+        property bool pill: false
         property color ink: primary ? win.contrast : onState ? win.accent : btn.hovered ? win.fg : win.muted
         property int iconSize: 18
         property string tip: ""
@@ -370,9 +372,12 @@ ApplicationWindow {
         ToolTip.text: tip
         ToolTip.delay: 550
         background: Rectangle {
-            radius: btn.text ? win.cfg.radius : width / 2
-            color: btn.primary ? (btn.hovered ? Qt.lighter(win.accent, 1.14) : win.accent) : btn.down || btn.onState && btn.nav ? win.tint(win.fg, 0.15) : btn.hovered ? win.tint(win.fg, 0.095) : btn.flatBtn ? "transparent" : win.tint(win.surface, 0.86)
-            border.width: btn.flatBtn || btn.primary ? 0 : 1
+            radius: btn.pill ? height / 2 : btn.text ? win.cfg.radius : width / 2
+            color: btn.primary ? (btn.hovered ? Qt.lighter(win.accent, 1.12) : win.accent)
+                 : btn.down ? win.tint(win.fg, 0.14)
+                 : btn.onState && (btn.nav || btn.pill) ? win.tint(win.accent, btn.hovered ? 0.22 : 0.15)
+                 : btn.hovered ? win.tint(win.fg, 0.095) : btn.flatBtn ? "transparent" : win.tint(win.surface, 0.94)
+            border.width: btn.flatBtn || btn.primary || btn.pill ? 0 : 1
             border.color: win.line
             Rectangle {
                 visible: btn.nav && btn.onState
@@ -402,7 +407,7 @@ ApplicationWindow {
                 width: parent.width - x - (btn.glyph ? 8 : 0)
                 color: btn.primary ? win.contrast : btn.onState && !btn.nav ? win.accent : win.fg
                 font.pixelSize: btn.nav ? 14 : 13
-                font.weight: btn.nav || btn.primary ? Font.DemiBold : Font.Medium
+                font.weight: btn.nav || btn.primary || btn.onState ? Font.DemiBold : Font.Medium
                 horizontalAlignment: btn.glyph ? Text.AlignLeft : Text.AlignHCenter
             }
         }
@@ -452,16 +457,42 @@ ApplicationWindow {
         property var track: ({})
         radius: win.cfg.radius
         clip: true
-        color: win.tint(win.accent, 0.21)
-        Image {
+        color: win.tint(win.accent, 0.11)
+        Rectangle {
+            visible: !coverImage.visible && art.width > 84
             anchors.centerIn: parent
-            width: parent.width * 0.5
+            width: parent.width * 0.76
             height: width
-            cache: true
-            source: "image://icon/music/ffffff"
+            radius: width / 2
+            color: win.tint(win.side, 0.74)
+            border.color: win.line
+            Rectangle {
+                anchors.centerIn: parent
+                width: parent.width * 0.78
+                height: width
+                color: "transparent"
+                border.color: win.line
+                radius: width / 2
+            }
+            Rectangle {
+                anchors.centerIn: parent
+                width: parent.width * 0.48
+                height: width
+                radius: width / 2
+                color: win.accent
+            }
+        }
+        Image {
+            visible: !coverImage.visible
+            anchors.centerIn: parent
+            width: parent.width * (art.width > 84 ? 0.22 : 0.52)
+            height: width
+            source: "image://icon/wave/" + (art.width > 84 ? win.contrast : win.accent).toString().slice(1)
             mipmap: true
         }
         Image {
+            id: coverImage
+            visible: status === Image.Ready
             anchors.fill: parent
             asynchronous: true
             sourceSize.width: Math.max(120, art.width * 2)
@@ -629,7 +660,7 @@ ApplicationWindow {
                     delegate: Btn {
                         required property int index
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 39
+                        Layout.preferredHeight: 42
                         glyph: win.icons[index]
                         text: win.labels[index]
                         nav: true
@@ -751,7 +782,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         color: win.muted
                         font.pixelSize: 13
-                        text: win.page === 8 ? win.b.similarInfo : win.page === 0 && win.section === 1 && win.trendMode === 2 ? win.b.reason : [win.section === 0 ? (win.b.reason || "Персональные рекомендации и тренды SoundCloud") : win.section === 1 && win.trendMode === 1 && !win.b.genres.length ? "Выберите жанр, чтобы начать" : win.section === 1 ? (win.b.trendInfo || "Сейчас в тренде на SoundCloud") : "Недавние прослушивания", win.b.searchInfo || "Найдите трек или исполнителя", win.b.likes.length + " в избранном", win.pl >= 0 ? win.rows.length + " треков" : "Ваши подборки", win.b.importing ? "Читаем файлы…" : "Перетащите файлы или папку в окно", "Определите трек по звуку", "Оформление и поведение приложения", win.b.queue.length + " треков"][win.page]
+                        text: win.page === 8 ? win.b.similarInfo : win.page === 0 && win.section === 1 && win.trendMode === 2 ? "По мотивам ваших прослушиваний" : [win.section === 0 ? (win.b.reason || "Персональные рекомендации и тренды SoundCloud") : win.section === 1 && win.trendMode === 1 && !win.b.genres.length ? "Выберите жанр, чтобы начать" : win.section === 1 ? (win.b.trendInfo || "Сейчас в тренде на SoundCloud") : "Недавние прослушивания", win.b.searchInfo || "Найдите трек или исполнителя", win.b.likes.length + " в избранном", win.pl >= 0 ? win.rows.length + " треков" : "Ваши подборки", win.b.importing ? "Читаем файлы…" : "Перетащите файлы или папку в окно", "Определите трек по звуку", "Оформление и поведение приложения", win.b.queue.length + " треков"][win.page]
                     }
                 }
                 Btn {
@@ -767,9 +798,9 @@ ApplicationWindow {
                     onClicked: win.b.playWave(0)
                 }
                 Btn {
-                    visible: win.page === 0 && win.section === 0
+                    visible: win.page === 0 && (win.section === 0 || (win.section === 1 && win.trendMode === 2 && win.b.wavePending))
                     enabled: win.b.waveState !== "loading"
-                    text: win.b.waveState === "loading" ? "Загрузка…" : win.b.waveState === "error" ? "Повторить" : "Обновить подборку"
+                    text: win.b.waveState === "loading" ? "Загрузка…" : win.b.waveState === "error" ? "Повторить" : win.b.wavePending ? "Применить изменения" : "Обновить подборку"
                     onClicked: win.b.waveState === "error" ? win.b.retryWave() : win.b.recommend(true)
                 }
                 Btn {
@@ -826,6 +857,7 @@ ApplicationWindow {
                         required property int index
                         required property string modelData
                         text: modelData
+                        pill: true
                         primary: index === win.section
                         onClicked: {
                             win.section = index;
@@ -889,19 +921,6 @@ ApplicationWindow {
                 elide: Text.ElideRight
             }
             RowLayout {
-                visible: win.page === 0 && win.section === 0 && win.b.wave.length > 0
-                Btn {
-                    visible: win.b.waveState === "ready"
-                    text: "Ещё треки"
-                    onClicked: win.b.appendWave()
-                }
-                Txt {
-                    visible: win.b.waveState === "end"
-                    text: "Все треки подборки загружены"
-                    color: win.muted
-                }
-            }
-            RowLayout {
                 visible: win.page === 0 && win.section === 1
                 Repeater {
                     model: ["Популярное сейчас", "Жанры для вас", "Похожие на то, что вы слушаете"]
@@ -909,6 +928,8 @@ ApplicationWindow {
                         required property int index
                         required property string modelData
                         text: modelData
+                        flatBtn: true
+                        pill: true
                         onState: win.trendMode === index
                         onClicked: {
                             win.trendMode = index;
@@ -943,6 +964,7 @@ ApplicationWindow {
                     required property int index
                     required property string modelData
                     text: modelData
+                    pill: true
                     onState: index === win.genre
                     onClicked: {
                         win.genre = index;
@@ -952,11 +974,40 @@ ApplicationWindow {
             }
             Input {
                 id: searchBox
+                objectName: "trackSearch"
+                leftPadding: 46
+                rightPadding: 48
+                implicitHeight: 48
+                Image {
+                    anchors.verticalCenter: parent.verticalCenter
+                    x: 15
+                    width: 21
+                    height: width
+                    source: "image://icon/search/" + (searchBox.activeFocus ? win.accent : win.fg).toString().slice(1)
+                    opacity: searchBox.activeFocus ? 1 : 0.64
+                    mipmap: true
+                }
+                Btn {
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.right: parent.right
+                    anchors.rightMargin: 6
+                    visible: searchBox.text.length > 0
+                    flatBtn: true
+                    glyph: "close"
+                    tip: "Очистить поиск"
+                    onClicked: {
+                        debounce.stop();
+                        searchBox.clear();
+                        win.b.search("");
+                        searchBox.forceActiveFocus();
+                    }
+                }
                 visible: win.page === 1
                 Layout.fillWidth: true
                 placeholderText: "Что будем слушать? Трек, артист, жанр…"
                 onTextEdited: {
                     debounce.stop();
+                    list.resetScroll();
                     win.b.invalidateSearch();
                     if (text.trim().length < 2)
                         win.b.search(text);
@@ -977,7 +1028,7 @@ ApplicationWindow {
                 id: list
                 readonly property bool cards: !!win.cfg.cards && [0, 1, 2, 4, 8].includes(win.page)
                 cellWidth: cards ? width / Math.max(1, Math.floor(width / (win.cfg.card_size + 14))) : width
-                cellHeight: cards ? Math.min(win.cfg.card_size, cellWidth - 14) + 118 : win.cfg.compact_rows ? 52 : 68
+                cellHeight: cards ? Math.floor(cellWidth) + 78 : win.cfg.compact_rows ? 52 : 68
                 onCardsChanged: Qt.callLater(() => list.positionViewAtBeginning())
                 visible: win.page !== 5 && win.page !== 6 && !(win.page === 3 && win.pl < 0)
                 Layout.fillHeight: true
@@ -1013,25 +1064,71 @@ ApplicationWindow {
                     onTriggered: if (list.visible && !list.moving && track)
                         win.b.prepare(track)
                 }
+                readonly property string feed: win.page === 1 ? "search" : win.page === 8 && !win.showSameFolder ? "similar" :
+                    win.page === 0 && win.section === 1 ? (win.trendMode === 2 ? "related" : "trends") : ""
+                readonly property bool inHistory: win.page === 0 && win.section === 2
+                readonly property string phase: inWave ? win.b.waveState : inHistory ?
+                    (win.recentLimit < win.b.recent.length ? "ready" : "end") : (win.b.pageStates[feed] || "")
+                function resetScroll() {
+                    trackWheel.tween.stop();
+                    list.cancelFlick();
+                    prepare.stop();
+                    list.positionViewAtBeginning();
+                }
+                function more() {
+                    if (inHistory)
+                        win.recentLimit += 40;
+                    else if (inWave) {
+                        if (phase === "error")
+                            win.b.retryWave();
+                        else
+                            win.b.appendWave();
+                    } else if (feed)
+                        win.b.loadMore(feed);
+                }
+                Timer {
+                    id: nearEnd
+                    interval: 35
+                    onTriggered: {
+                        if (list.visible && list.count > 0 && list.phase === "ready" && list.height > 0 &&
+                            list.contentY - list.originY + list.height + list.cellHeight >= list.contentHeight - 1)
+                            list.more();
+                    }
+                }
+                onCountChanged: nearEnd.restart()
+                onHeightChanged: nearEnd.restart()
+                onPhaseChanged: nearEnd.restart()
+                footer: Item {
+                    width: list.width - 14
+                    height: list.count > 0 && list.phase ? 52 : 0
+                    visible: height > 0
+                    Btn {
+                        anchors.centerIn: parent
+                        visible: list.phase === "error" || list.phase === "more"
+                        text: list.phase === "error" ? "Повторить" : "Искать дальше"
+                        onClicked: list.more()
+                    }
+                    Txt {
+                        anchors.centerIn: parent
+                        visible: list.phase === "loading" || list.phase === "end"
+                        text: list.phase === "loading" ? "Загружаем ещё…" : "Все треки загружены"
+                        color: win.muted
+                        font.pixelSize: 13
+                    }
+                }
                 onContentYChanged: {
                     prepare.stop();
                     if (inWave)
                         scrollPause.restart();
-                    if (win.page === 0 && win.section === 0 && win.b.waveState === "ready" && count > 0 && contentHeight > height && contentY - originY + height >= 0.7 * contentHeight) {
-                        win.b.appendWave();
-                    }
+                    if (!nearEnd.running)
+                        nearEnd.start();
                 }
                 Connections {
                     target: win
-                    function onPageChanged() {
-                        trackWheel.tween.stop();
-                        prepare.stop();
-                    }
-                    function onSectionChanged() {
-                        trackWheel.tween.stop();
-                        prepare.stop();
-                        list.positionViewAtBeginning();
-                    }
+                    function onPageChanged() { list.resetScroll(); }
+                    function onSectionChanged() { list.resetScroll(); }
+                    function onGenreChanged() { list.resetScroll(); }
+                    function onTrendModeChanged() { list.resetScroll(); }
                 }
                 delegate: Rectangle {
                     id: row
@@ -1041,18 +1138,28 @@ ApplicationWindow {
                     readonly property bool active: win.page === 7 ? win.b.index === index : win.song.id === t.id
                     readonly property bool over: hover.hovered
                     readonly property bool tile: list.cards
+                    readonly property bool blocked: !!t.unsupported
+                    readonly property string badge: blocked ? "В SoundCloud" : t.policy === "SNIP" ? "Превью" : ""
                     width: list.cellWidth - 14
                     height: list.cellHeight - (tile ? 14 : 3)
                     radius: win.cfg.radius
-                    color: active ? win.tint(win.accent, 0.14) : over ? win.tint(win.fg, 0.11) : tile ? win.surface : "transparent"
+                    color: active ? Qt.tint(win.surface, win.tint(win.accent, 0.15)) : over ? Qt.tint(win.surface, win.tint(win.fg, 0.06)) : tile ? win.surface : "transparent"
+                    border.width: active ? 1 : 0
+                    border.color: win.tint(win.accent, 0.42)
                     function play() {
                         player.forceActiveFocus(Qt.MouseFocusReason);
-                        if (active)
+                        if (blocked)
+                            win.b.openOriginal(t);
+                        else if (active)
                             win.b.toggle();
                         else if (win.page === 7)
                             win.b.jump(index);
                         else if (win.page === 0 && win.section === 0)
                             win.b.playWave(index);
+                        else if (list.inHistory)
+                            win.b.play(win.b.recent, index);
+                        else if (list.feed && list.phase)
+                            win.b.playPage(list.feed, index);
                         else
                             win.b.play(win.rows, index);
                     }
@@ -1060,7 +1167,7 @@ ApplicationWindow {
                         id: hover
                         cursorShape: Qt.PointingHandCursor
                         onHoveredChanged: {
-                            if (hovered && !row.active && !row.t.path) {
+                            if (hovered && !row.active && !row.blocked && !row.t.path) {
                                 prepare.track = row.t;
                                 prepare.restart();
                             } else if (prepare.track && prepare.track.id === row.t.id)
@@ -1082,7 +1189,7 @@ ApplicationWindow {
                         id: thumb
                         x: row.tile ? Math.round((row.width - width) / 2) : 9
                         y: row.tile ? 10 : 6
-                        width: Math.max(1, row.tile ? row.height - 124 : row.height - 12)
+                        width: Math.max(1, row.tile ? row.width - 20 : row.height - 12)
                         height: width
                         track: row.t
                     }
@@ -1109,14 +1216,15 @@ ApplicationWindow {
                         width: 116
                         horizontalAlignment: Text.AlignRight
                         visible: !row.tile
-                        text: row.t.policy === "SNIP" ? "ПРЕВЬЮ" : (win.cfg.show_plays && row.t.plays ? "▷  " + win.count(row.t.plays) : "")
-                        color: row.t.policy === "SNIP" ? win.accent : win.muted
+                        text: row.badge || (win.cfg.show_plays && row.t.plays ? "▷  " + win.count(row.t.plays) : "")
+                        color: row.badge ? win.accent : win.muted
                         font.pixelSize: 12
                     }
                     Txt {
                         x: row.tile ? 10 : row.width - 97 - width
                         y: row.tile ? row.height - 28 - height / 2 : (row.height - height) / 2
-                        text: (row.tile && row.t.policy === "SNIP" ? "Превью · " : "") + win.fmt(row.t.duration)
+                        text: row.tile && row.badge ? row.badge : win.fmt(row.t.duration)
+                        width: row.tile ? Math.max(0, row.width - 92) : implicitWidth
                         color: win.muted
                         font.pixelSize: 13
                     }
@@ -1128,7 +1236,8 @@ ApplicationWindow {
                                 x: thumb.x + (thumb.width - width) / 2
                                 y: thumb.y + (thumb.height - height) / 2
                                 primary: true
-                                glyph: row.active && win.showPause ? "pause" : "play"
+                                glyph: row.blocked ? "cloud" : row.active && win.showPause ? "pause" : "play"
+                                tip: row.blocked ? "Формат не поддерживается. Открыть в SoundCloud" : ""
                                 onClicked: row.play()
                             }
                             Row {
@@ -1167,7 +1276,19 @@ ApplicationWindow {
                         anchors.horizontalCenter: parent.horizontalCenter
                         font.pixelSize: 20
                         font.weight: Font.DemiBold
-                        text: win.page === 8 ? win.b.similarInfo : win.page === 0 ? (win.section === 0 ? "Начните с любимой музыки" : win.section === 2 ? "Вы ещё ничего не слушали" : "Тренды SoundCloud") : win.page === 1 ? "Найдите свой трек" : win.page === 4 ? "Добавьте любимую музыку" : "Здесь пока пусто"
+                        text: {
+                            if (list.phase === "loading")
+                                return "Загружаем треки…";
+                            if (list.phase === "error")
+                                return "Не удалось загрузить треки";
+                            if (win.page === 8 || list.feed === "related")
+                                return "Похожих треков пока нет";
+                            if (win.page === 0)
+                                return ["Начните с любимой музыки", "По этому жанру пока нет треков", "Вы ещё ничего не слушали"][win.section];
+                            if (win.page === 1)
+                                return searchBox.text.trim().length < 2 ? "Найдите свой трек" : "Ничего не найдено";
+                            return win.page === 4 ? "Добавьте любимую музыку" : "Здесь пока пусто";
+                        }
                     }
                     Txt {
                         anchors.horizontalCenter: parent.horizontalCenter
@@ -1188,10 +1309,12 @@ ApplicationWindow {
                     }
                     Btn {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        visible: win.page !== 1 && win.page !== 4
+                        visible: list.phase === "error" || list.phase === "more" || (win.page !== 1 && win.page !== 4 && list.phase !== "loading")
                         primary: true
-                        text: win.page === 0 && win.section === 0 ? "Открыть тренды" : "Перейти к поиску"
-                        onClicked: if (win.page === 0 && win.section === 0)
+                        text: list.phase === "error" ? "Повторить" : list.phase === "more" ? "Искать дальше" : win.page === 0 && win.section === 0 ? "Открыть тренды" : "Перейти к поиску"
+                        onClicked: if (list.phase === "error" || list.phase === "more")
+                            list.more()
+                        else if (win.page === 0 && win.section === 0)
                             win.section = 1
                         else
                             win.go(1)
@@ -1420,6 +1543,12 @@ ApplicationWindow {
                                 enabled: fragmentTime.acceptableInput
                                 onClicked: win.b.retryFragment(Number(fragmentTime.text))
                             }
+                            Txt {
+                                visible: win.b.canRetry
+                                Layout.maximumWidth: 175
+                                text: win.b.retrySource
+                                color: win.muted
+                            }
                         }
                         RowLayout {
                             visible: !!win.b.match.title
@@ -1478,8 +1607,8 @@ ApplicationWindow {
                                 required property int index
                                 Layout.fillWidth: true
                                 Btn {
-                                    glyph: "play"
-                                    tip: "Слушать в SoundCloud"
+                                    glyph: modelData.unsupported ? "cloud" : "play"
+                                    tip: modelData.unsupported ? "Открыть оригинал в SoundCloud" : "Слушать в SoundCloud"
                                     onClicked: win.b.play(win.b.found, index)
                                 }
                                 ColumnLayout {
@@ -1491,7 +1620,7 @@ ApplicationWindow {
                                     Txt {
                                         color: win.muted
                                         font.pixelSize: 12
-                                        text: (modelData.exact ? "Совпадают артист и название" : "Другой вариант") + (modelData.policy === "SNIP" ? " · Превью" : "")
+                                        text: (modelData.exact ? "Совпадают артист и название" : "Другой вариант") + (modelData.unsupported ? " · Формат не поддерживается" : modelData.policy === "SNIP" ? " · Превью" : "")
                                     }
                                 }
                             }
@@ -1813,7 +1942,7 @@ ApplicationWindow {
                             }
                         }
                         Txt {
-                            text: "Если треков меньше пяти, учитываем последний месяц."
+                            text: "Если за выбранный срок меньше пяти записей, берём 30 дней. Лайки учитываем за всё время."
                             color: win.muted
                         }
                     }
@@ -1917,7 +2046,7 @@ ApplicationWindow {
                             font.bold: true
                         }
                         Txt {
-                            text: win.b.loading ? (win.showPause ? "Загрузка…" : "Пауза · загрузка…") : win.song.artist || "Выберите трек"
+                            text: win.b.waitingForWave ? "Ждём треки…" : win.b.loading ? (win.showPause ? "Загрузка…" : "Пауза · загрузка…") : win.song.artist || "Выберите трек"
                             Layout.fillWidth: true
                             color: win.muted
                             font.pixelSize: 12
@@ -1926,13 +2055,13 @@ ApplicationWindow {
                     Btn {
                         flatBtn: true
                         glyph: "dots"
-                        enabled: win.hasSong
+                        visible: win.hasSong
                         tip: "Действия с треком"
                         onClicked: win.context(win.song, this, 0, 0)
                     }
                     Btn {
                         flatBtn: true
-                        enabled: win.hasSong
+                        visible: win.hasSong
                         onState: !!win.likeMap[win.song.id]
                         glyph: onState ? "liked" : "heart"
                         onClicked: win.b.like(win.song)
@@ -2150,6 +2279,7 @@ ApplicationWindow {
         }
         Option {
             text: "Играть следующим"
+            enabled: !win.chosen.unsupported
             onTriggered: win.b.enqueue(win.chosen, true)
         }
         Option {
@@ -2159,6 +2289,7 @@ ApplicationWindow {
         }
         Option {
             text: "Добавить в очередь"
+            enabled: !win.chosen.unsupported
             onTriggered: win.b.enqueue(win.chosen, false)
         }
         Option {
@@ -2384,10 +2515,21 @@ ApplicationWindow {
             radius: 11
             border.color: win.line
         }
-        contentItem: Txt {
-            id: toastLabel
-            width: Math.min(implicitWidth, 650)
-            wrapMode: Text.Wrap
+        contentItem: RowLayout {
+            Txt {
+                id: toastLabel
+                Layout.maximumWidth: 650
+                wrapMode: Text.Wrap
+            }
+            Btn {
+                visible: win.b.canUndoHide && toastLabel.text === "Скрыто из рекомендаций"
+                text: "Отменить"
+                primary: true
+                onClicked: {
+                    win.b.undoHide();
+                    toast.close();
+                }
+            }
         }
         Timer {
             id: hideToast

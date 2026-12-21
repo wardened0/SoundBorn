@@ -65,11 +65,11 @@ FinishedLabel=Откройте плеер из меню «Пуск» или за
 [Tasks]
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Ярлыки"
 
-[InstallDelete]
-Type: filesandordirs; Name: "{app}\Recognizer"; Check: UpgradingSoundBorn
-
 [Files]
-Source: "{#Payload}\SoundBorn\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#Payload}\recognizer.sha256"; Flags: dontcopy
+Source: "{#Payload}\SoundBorn\Recognizer\*"; DestDir: "{app}\Recognizer"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#Payload}\SoundBorn\SoundBorn.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Payload}\SoundBorn\*"; Excludes: "\Recognizer\*,\SoundBorn.exe"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\SoundBorn"; Filename: "{app}\SoundBorn.exe"; WorkingDir: "{app}"
@@ -86,12 +86,83 @@ Filename: "{app}\SoundBorn.exe"; WorkingDir: "{app}"; Description: "Запуст
 Filename: "{app}\SoundBorn.exe"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent; Check: RestartAfterUpdate
 
 [Code]
+var
+  SavedHelper, SavedPlayer: String;
+  Completed: Boolean;
+
 function UpgradingSoundBorn: Boolean;
 begin
   Result := FileExists(ExpandConstant('{app}\SoundBorn.exe')) and
             FileExists(ExpandConstant('{app}\unins000.dat')) and
             FileExists(ExpandConstant('{app}\unins000.exe')) and
             FileExists(ExpandConstant('{app}\Recognizer\Recognizer.exe'));
+end;
+
+procedure VerifyRecognizer; forward;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Root, Backup: String;
+begin
+  if CurStep = ssPostInstall then begin
+    VerifyRecognizer;
+    Completed := True;
+  end;
+  if CurStep <> ssInstall then Exit;
+  ExtractTemporaryFile('recognizer.sha256');
+  if not UpgradingSoundBorn then Exit;
+  Root := ExpandConstant('{app}\');
+  Backup := Root + 'Recognizer.rollback';
+  if DirExists(Backup) or FileExists(Root + 'SoundBorn.exe.rollback') then
+    RaiseException('Найдена резервная копия предыдущего обновления. Проверьте папку установки.');
+  if not RenameFile(Root + 'Recognizer', Backup) then
+    RaiseException('Закройте распознавание и повторите обновление.');
+  SavedHelper := Backup;
+  if not RenameFile(Root + 'SoundBorn.exe', Root + 'SoundBorn.exe.rollback') then
+    RaiseException('Закройте SoundBorn и повторите обновление.');
+  SavedPlayer := Root + 'SoundBorn.exe.rollback';
+#ifdef QA
+  if ExpandConstant('{param:QAFailure|}') = 'cancel' then Abort;
+  if ExpandConstant('{param:QAFailure|}') = 'copy' then CreateDir(Root + 'SoundBorn.exe');
+#endif
+end;
+
+procedure DeinitializeSetup;
+var
+  Root: String;
+begin
+  if SavedHelper = '' then Exit;
+  if Completed then begin
+    DelTree(SavedHelper, True, True, True);
+    DeleteFile(SavedPlayer);
+    Exit;
+  end;
+  Root := ExpandConstant('{app}\');
+  if DirExists(Root + 'Recognizer') then DelTree(Root + 'Recognizer', True, True, True);
+  if not RenameFile(SavedHelper, Root + 'Recognizer') then Log('Restore failed: ' + SavedHelper);
+  if SavedPlayer <> '' then begin
+#ifdef QA
+    if ExpandConstant('{param:QAFailure|}') = 'copy' then RemoveDir(Root + 'SoundBorn.exe');
+#endif
+    DeleteFile(Root + 'SoundBorn.exe');
+    if not RenameFile(SavedPlayer, Root + 'SoundBorn.exe') then Log('Restore failed: ' + SavedPlayer);
+  end;
+end;
+
+procedure VerifyRecognizer;
+var
+  Lines: TArrayOfString;
+  I: Integer;
+  Path: String;
+begin
+  if not LoadStringsFromFile(ExpandConstant('{tmp}\recognizer.sha256'), Lines) then
+    RaiseException('Не удалось прочитать список файлов распознавания.');
+  if GetArrayLength(Lines) = 0 then RaiseException('Нет файлов распознавания.');
+  for I := 0 to GetArrayLength(Lines) - 1 do begin
+    Path := ExpandConstant('{app}\Recognizer\') + Copy(Lines[I], 67, Length(Lines[I]));
+    if not FileExists(Path) or (CompareText(GetSHA256OfFile(Path), Copy(Lines[I], 1, 64)) <> 0) then
+      RaiseException('Ошибка проверки файлов распознавания.');
+  end;
 end;
 
 function RestartAfterUpdate: Boolean;

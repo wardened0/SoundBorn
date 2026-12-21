@@ -7,7 +7,7 @@ import sys
 import os
 
 root = Path(__file__).resolve().parents[1]
-output = root / 'release/SoundBorn/licenses'
+output = Path((root/"work/release-runtime.txt").read_text(encoding="utf-8")) / "licenses"
 output.mkdir(exist_ok=True, parents=True)
 qt = Path(os.environ.get("QTDIR", root / "work/Qt/6.8.3/msvc2022_64"))
 for name in ['LGPL-3.0-only.txt','GPL-3.0-only.txt']:

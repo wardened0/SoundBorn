@@ -21,6 +21,12 @@ if (!(Test-Path -LiteralPath "$stage\SoundBorn\SoundBorn.exe")) {
 }
 python -X utf8 installer/compare.py "$stage\SoundBorn" $version --exact
 if($LASTEXITCODE) {throw 'Incomplete or modified staging directory'}
+$helper=Join-Path $stage 'SoundBorn\Recognizer'
+$files=Get-ChildItem -LiteralPath $helper -Recurse -File
+if (!$files -or !(Test-Path -LiteralPath "$helper\Recognizer.exe")) { throw 'Missing Recognizer' }
+$files | ForEach-Object {
+    (Get-FileHash -LiteralPath $_.FullName).Hash+'  '+$_.FullName.Substring($helper.Length+1)
+} | Set-Content -Encoding UTF8 "$stage\recognizer.sha256"
 $options=@("/DMyVersion=$version","/DPayload=$stage")
 $dest='release'
 if ($QA) { $options+='/DQA'; $dest='work\qa-setup' }

@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 root=Path(__file__).resolve().parents[1]
-src=Path(os.environ.get("SOUNDBORN_TEST_EXE",root/"work/qa220/SoundBorn.exe")).parent
+src=Path(os.environ["SOUNDBORN_TEST_EXE"]).parent if "SOUNDBORN_TEST_EXE" in os.environ else Path((root/"work/test-runtime.txt").read_text(encoding="utf-8"))
 with tempfile.TemporaryDirectory(dir=root/"work") as d:
     target=Path(d)/"SoundBorn"
     shutil.copytree(src,target)

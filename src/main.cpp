@@ -17,6 +17,8 @@
 #include "../tests/scroll.h"
 #include "../tests/rank.h"
 #include "../tests/presence.h"
+#include <fileref.h>
+#include <tag.h>
 #endif
 #include <windows.h>
 #include <dwmapi.h>
@@ -92,6 +94,24 @@ class Covers : public QQmlNetworkAccessManagerFactory {
 };
 int main(int argc, char **argv) {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+#ifdef SOUNDBORN_TESTS
+    if (argc == 3 && QByteArray(argv[1]) == "--stub-helper") {
+        QByteArray payload;
+        char buffer[8192];
+        DWORD n;
+        while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), buffer, sizeof(buffer), &n, nullptr) && n)
+            payload.append(buffer, n);
+        if (!payload.startsWith("RIFF") || payload.size() < 88244)
+            return 1;
+        const QByteArray mode(argv[2]);
+        if (mode == "delay")
+            Sleep(3000);
+        const QByteArray result = mode == "miss" ? "{}" : mode == "invalid" ? "broken" :
+            mode == "network" ? R"({"error":"network"})" : R"({"artist":"Artist","title":"Song"})";
+        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), result.constData(), DWORD(result.size()), &n, nullptr);
+        return 0;
+    }
+#endif
     for (const char *key :
          {"QT_PLUGIN_PATH", "QML_IMPORT_PATH", "QML2_IMPORT_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"})
         qunsetenv(key);
@@ -136,6 +156,44 @@ int main(int argc, char **argv) {
         return 2;
     }
 #ifdef SOUNDBORN_TESTS
+    if (test && temp && args.contains("--verify") && args.value(args.indexOf("--verify")+1)=="21") {
+        {
+            Engine seed(root, legacy, true);
+            if (!seed.error.isEmpty()) return 110;
+            QSqlQuery damage;
+            if (!damage.exec("UPDATE library SET payload='broken' WHERE section='settings'")) return 111;
+        }
+        {
+            Engine recovered(root, legacy, true);
+            if (!recovered.error.isEmpty() || recovered.likes.size()!=1 || recovered.recoveryInfo.isEmpty() ||
+                QDir(root).entryList({"library-recovery-*.sqlite"}, QDir::Files).size()!=1) return 112;
+            QSqlQuery q;
+            if (!q.exec("PRAGMA max_page_count=1")) return 113;
+            q.finish();
+            recovered.setting("theme", QString(200000, 'x'));
+            recovered.flush();
+            if (recovered.error.isEmpty()) return 114;
+            q.exec("PRAGMA max_page_count=10000");
+            q.finish();
+            recovered.setting("theme", "light");
+            recovered.flush();
+            if (!recovered.error.isEmpty()) return 115;
+        }
+        {
+            auto locker = QSqlDatabase::addDatabase("QSQLITE", "locker");
+            locker.setDatabaseName(root + "/library.sqlite");
+            if (!locker.open() || !QSqlQuery("BEGIN EXCLUSIVE", locker).isActive()) return 116;
+            Engine blocked(root, legacy, true);
+            if (blocked.error.isEmpty()) return 117;
+            locker.rollback();
+        }
+        QSqlDatabase::removeDatabase("locker");
+        Engine reopened(root, legacy, true);
+        if (!reopened.error.isEmpty() || reopened.likes.size()!=1 || reopened.settings.value("theme")!="light")
+            return 118;
+        qInfo()<<"probe SQLite recovery, lock, full disk OK";
+        return 0;
+    }
     if (captionTest) {
         if (QGuiApplication::platformName() != "windows")
             return 30;
@@ -163,6 +221,8 @@ int main(int argc, char **argv) {
             MessageBoxW(nullptr, engine.error.toStdWString().c_str(), L"SoundBorn", MB_ICONWARNING);
         return 3;
     }
+    if (!test && !engine.recoveryInfo.isEmpty())
+        MessageBoxW(nullptr, engine.recoveryInfo.toStdWString().c_str(), L"SoundBorn", MB_ICONWARNING);
 #ifdef SOUNDBORN_TESTS
     if (captionTest) {
         if (engine.settings.value("caption_color") != "#336699" || !engine.settings.value("cards").toBool() ||
@@ -204,7 +264,7 @@ int main(int argc, char **argv) {
     window->show();
 #ifdef SOUNDBORN_TESTS
     if (args.contains("--release-test")) {
-        app.setApplicationVersion("2.2.2");
+        app.setApplicationVersion("2.2.3");
         QObject::connect(&engine,&Engine::updateInfoChanged,&app,[&]{
             qInfo()<<"probe update"<<engine.updateInfo;
             if(engine.updateInfo=="verified") app.exit(0);
@@ -225,6 +285,8 @@ int main(int argc, char **argv) {
         return app.exec();
     }
     if (args.contains("--more-test")) {
+        if (args.contains("--audit"))
+            return checkProfile(engine, app, args.value(args.indexOf("--audit") + 1));
         QObject::connect(&engine,&Engine::waveChanged,&app,[&,previous=List{},stage=0]( ) mutable {
             if(engine.wave.isEmpty()) return;
             qInfo()<<"probe wave"<<stage<<engine.wave.size();
@@ -274,6 +336,9 @@ int main(int argc, char **argv) {
                     cache.start();
                     engine.search("deep house");
                     qInfo() << "cache-ms" << cache.elapsed();
+                if (engine.results.size() != 40)
+                    return app.exit(87);
+                engine.loadMore("search");
                 });
             },
             Qt::SingleShotConnection);
@@ -291,7 +356,7 @@ int main(int argc, char **argv) {
                 return;
             }
             if (engine.position > 500 && engine.wave.size() && engine.trends.size() &&
-                engine.results.size() && engine.found.size() && engine.recent.size() &&
+                engine.results.size() == 80 && engine.found.size() && engine.recent.size() &&
                 !engine.similar.isEmpty() && locate(engine.similar, engine.likes.first().toMap()) < 0) {
                 window->grabWindow().save("test-online.png");
                 app.exit(0);
@@ -330,6 +395,9 @@ int main(int argc, char **argv) {
             return verifyUpdate(engine)?0:79;
         }
         if (page == 15) return verifyRank(engine);
+        if (page == 22) return checkPages(window, engine);
+        if (page == 23) return checkRecognition(engine, root);
+        if (page == 24 && args.contains("--devices")) return checkDevices(engine);
         if (page == 14) {
             if (engine.settings.value("scroll_speed").toInt() != 85) return 65;
             engine.setting("cards", true);
@@ -378,7 +446,7 @@ int main(int argc, char **argv) {
         if (page == 5 && args.contains("--integrity-test")) {
             engine.recognize("url", "https://example.invalid/test");
         }
-        if (page == 4 || page == 13) {
+        if (page == 4 || page == 13 || page == 25) {
             QByteArray wav;
             QDataStream d(&wav, QIODevice::WriteOnly);
             d.setByteOrder(QDataStream::LittleEndian);
@@ -397,6 +465,41 @@ int main(int argc, char **argv) {
                 return 10;
             f.write(wav);
             f.close();
+            if (page == 25) {
+                QString oldArt;
+                for (auto color : {Qt::red, Qt::blue}) {
+                    QImage image(32, 32, QImage::Format_RGB32);
+                    image.fill(color);
+                    QBuffer picture;
+                    picture.open(QIODevice::WriteOnly);
+                    image.save(&picture, "PNG");
+                    {
+                        auto wide = QDir::toNativeSeparators(f.fileName()).toStdWString();
+                        TagLib::FileRef track(wide.c_str());
+                        if (track.isNull() || !track.tag()) return 120;
+                        track.tag()->setTitle(color == Qt::red ? "First" : "Second");
+                        TagLib::VariantMap art;
+                        art["data"] = TagLib::ByteVector(picture.data().constData(), unsigned(picture.size()));
+                        art["mimeType"] = TagLib::String("image/png");
+                        if (!track.setComplexProperties("PICTURE", {art}) || !track.save()) return 121;
+                    }
+                    QEventLoop loop;
+                    QObject::connect(&engine, &Engine::importingChanged, &loop, [&] {
+                        if (!engine.importing) loop.quit();
+                    });
+                    QTimer::singleShot(6000, &loop, &QEventLoop::quit);
+                    engine.importFiles(List{QUrl::fromLocalFile(f.fileName())});
+                    loop.exec();
+                    if (engine.local.size() != 1) return 122;
+                    const auto t = engine.local.first().toMap();
+                    const auto art = str(t, "artwork");
+                    if (!QFile::exists(art) || (!oldArt.isEmpty() && (oldArt == art || QFile::exists(oldArt) ||
+                        str(t, "title") != "Second"))) return 123;
+                    oldArt = art;
+                }
+                engine.removeLocal(engine.local.first().toMap());
+                return QFile::exists(oldArt) ? 124 : 0;
+            }
             if (page == 13) {
                 engine.current = {{"path", f.fileName()}};
                 engine.position = 200;
@@ -410,6 +513,10 @@ int main(int argc, char **argv) {
                 return app.exec();
             }
             engine.recognize("file", QUrl::fromLocalFile(f.fileName()).toString());
+            QFile corrupt(root + "/broken.mp3");
+            if (!corrupt.open(QIODevice::WriteOnly)) return 10;
+            corrupt.write("not playable");
+            corrupt.close();
             engine.importFiles(List{QUrl::fromLocalFile(root)});
         }
         if (page == 6) {

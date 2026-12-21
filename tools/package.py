@@ -4,10 +4,53 @@ import re
 import hashlib
 import zipfile
 import shutil
+import os
+import subprocess
+import sys
+import tempfile
 
 root = Path(__file__).resolve().parents[1]
 version = re.search(r"project\(SoundBorn VERSION ([\d.]+)",(root/"CMakeLists.txt").read_text()).group(1)
-dist = root / "release/SoundBorn"
+def stage():
+    build = root / os.environ["SB_BUILD"]
+    qt = Path(os.environ["QTDIR"])
+    helper = Path(os.environ.get("SB_RECOGNIZER", root/"release/SoundBorn/Recognizer"))
+    manifest = (root/"assets/recognizer.sha256").read_text(encoding="utf-8").splitlines()
+    files = [f for f in sorted(helper.rglob("*")) if f.is_file()]
+    if not files or manifest != [hashlib.sha256(f.read_bytes()).hexdigest()+"  "+f.relative_to(helper).as_posix() for f in files]:
+        raise SystemExit("Recognizer does not match assets/recognizer.sha256")
+    test = os.environ["SB_TESTS"].upper() == "ON"
+    label = "test" if test else "release"
+    output = Path(tempfile.mkdtemp(prefix=label+"-", dir=root/"work"))/"SoundBorn"
+    output.mkdir()
+    for name in ("SoundBorn.exe", "tag.dll"):
+        shutil.copy2(build/name, output/name)
+    binary = output/"SoundBorn.exe"
+    actual = subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+        "(Get-Item -LiteralPath $env:SB_EXE).VersionInfo.ProductVersion"],
+        env=dict(os.environ, SB_EXE=str(binary)), text=True).strip()
+    if actual != version:
+        raise SystemExit(f"Wrong executable version {actual}, expected {version}")
+    subprocess.run([qt/"bin/windeployqt.exe", "--release", "--no-translations", "--qmldir", root/"qml",
+                    "--no-compiler-runtime", binary], check=True)
+    shutil.copy2(qt/"plugins/platforms/qoffscreen.dll", output/"platforms")
+    redist = Path(os.environ["VSINSTALLDIR"])/"VC/Redist/MSVC"
+    for dll in sorted(redist.glob("14.*/x64/Microsoft.VC*.CRT/*.dll")):
+        shutil.copy2(dll, output)
+    if not (output/"msvcp140.dll").is_file():
+        raise SystemExit("Missing Visual C++ runtime")
+    shutil.copytree(helper, output/"Recognizer")
+    marker = root/"work"/(label+"-runtime.txt")
+    marker.write_text(str(output), encoding="utf-8")
+    print(f"{label} {version}: {output}")
+
+if sys.argv[1:] == ["--stage"]:
+    stage()
+    sys.exit(0)
+
+dist = Path((root/"work/release-runtime.txt").read_text(encoding="utf-8"))
+destination = Path(os.environ.get("SB_PACKAGE_DIR", root/"release"))
+destination.mkdir(parents=True, exist_ok=True)
 def include(f):
     path=f.relative_to(dist)
     if "Recognizer" in path.parts:
@@ -37,7 +80,7 @@ hashes = []
 for name,base,content in [
         (f"SoundBorn-{version}-win-x64.zip",dist,sorted(f for f in dist.rglob("*") if include(f))),
         (f"SoundBorn-{version}-source.zip",root,files)]:
-    path = root / "release" / name
+    path = destination / name
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=2) as z:
         for f in content:
             if not f.is_file():
@@ -50,4 +93,4 @@ for name,base,content in [
             raise RuntimeError("Archive check failed")
     hashes.append(hashlib.sha256(path.read_bytes()).hexdigest()+"  "+name)
     print(name,path.stat().st_size)
-(root/f"release/SHA256SUMS-{version}.txt").write_text("\n".join(hashes)+"\n", encoding="ascii")
+(destination/f"SHA256SUMS-{version}.txt").write_text("\n".join(hashes)+"\n", encoding="ascii")

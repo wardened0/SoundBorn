@@ -2,7 +2,7 @@
 from pathlib import Path
 import os, re, subprocess, sys
 root=Path(__file__).resolve().parents[1]
-exe=Path(os.environ.get("SOUNDBORN_TEST_EXE", root/"work"/"qa220"/"SoundBorn.exe"))
+exe=Path(os.environ["SOUNDBORN_TEST_EXE"]) if "SOUNDBORN_TEST_EXE" in os.environ else Path((root/"work/test-runtime.txt").read_text(encoding="utf-8"))/"SoundBorn.exe"
 cwd=root/"work"
 cwd.mkdir(exist_ok=True)
 env=dict(os.environ,QT_QPA_PLATFORM="offscreen",QSG_RHI_BACKEND="software",

@@ -89,7 +89,7 @@ void Playback::load(int id, QUrl url, QByteArray playlist, int target, bool exac
     player->setAudioOutput(output);
 #ifdef SOUNDBORN_TESTS
     const auto args = QCoreApplication::arguments();
-    if (args.contains("--seek-test") || args.contains("--local-test")) {
+    if (args.contains("--seek-test") || args.contains("--local-test") || args.contains("--audit")) {
         auto tap = new QAudioBufferOutput(player);
         player->setAudioBufferOutput(tap);
         connect(tap, &QAudioBufferOutput::audioBufferReceived, player, [this](const QAudioBuffer &b) {

@@ -20,6 +20,7 @@ Engine::Engine(QString path, QString legacy, bool off) : dir(path), offline(off)
     QDir().mkpath(dir);
     db = QSqlDatabase::addDatabase("QSQLITE");
     db.setDatabaseName(dir + "/library.sqlite");
+    db.setConnectOptions("QSQLITE_BUSY_TIMEOUT=1500");
     if (!db.open()) {
         error = db.lastError().text();
         return;
@@ -31,15 +32,36 @@ Engine::Engine(QString path, QString legacy, bool off) : dir(path), offline(off)
         return;
     }
     Map data;
+    QStringList damaged;
+    const QStringList arrays{"likes", "disliked", "playlists", "local_tracks", "history"};
     while (q.next()) {
+        const QString key = q.value(0).toString();
         auto doc = QJsonDocument::fromJson(q.value(1).toByteArray());
-        if (!doc.isObject()) {
-            error = "Не удалось прочитать библиотеку";
-            return;
+        const auto value = doc.object().value("value");
+        if (value.isUndefined() || (arrays.contains(key) && !value.isArray()) ||
+            (key == "settings" && !value.isObject()) || (key == "volume" && !value.isDouble())) {
+            damaged << key;
+            continue;
         }
-        data.insert(q.value(0).toString(), doc.object()["value"].toVariant());
+        data.insert(key, value.toVariant());
     }
-    const bool first = data.isEmpty();
+    if (q.lastError().isValid()) {
+        error = q.lastError().text();
+        return;
+    }
+    q.finish();
+    if (!damaged.isEmpty()) {
+        const QString backup = dir + "/library-recovery-" + QUuid::createUuid().toString(QUuid::Id128) + ".sqlite";
+        q.prepare("VACUUM INTO ?");
+        q.addBindValue(backup);
+        const bool saved = q.exec();
+        recoveryInfo = QString("Не удалось прочитать разделы %1. ").arg(damaged.join(", ")) +
+            (saved ? "Резервная копия сохранена в " + QDir::toNativeSeparators(backup)
+                   : QString("Не удалось создать копию. Сохранение отключено до перезапуска."));
+        if (!saved)
+            q.exec("PRAGMA query_only=ON");
+    }
+    const bool first = data.isEmpty() && damaged.isEmpty();
     if (first && QFile::exists(legacy)) {
         QFile f(legacy);
         if (!f.open(QIODevice::ReadOnly)) {
@@ -54,7 +76,8 @@ Engine::Engine(QString path, QString legacy, bool off) : dir(path), offline(off)
         data = doc.toVariant().toMap();
     }
     settings = defaults();
-    for (auto [key, v] : data.value("settings").toMap().asKeyValueRange())
+    const auto savedSettings = data.value("settings").toMap();
+    for (auto [key, v] : savedSettings.asKeyValueRange())
         if (settings.contains(key))
             settings[key] = v;
     likes = data["likes"].toList();
@@ -62,11 +85,12 @@ Engine::Engine(QString path, QString legacy, bool off) : dir(path), offline(off)
     local = data["local_tracks"].toList();
     history = data["history"].toList();
     disliked = data["disliked"].toList();
-    for (auto it : history.mid(0, 12))
+    for (auto it : std::as_const(history))
         recent << it.toMap().value("track", it);
     volume = qBound(0., data.value("volume", 0.75).toDouble(), 1.);
     index = -1;
     connect(this, &Engine::shuffleChanged, this, [this] {
+        trail.clear();
         played.clear();
         if (!current.isEmpty())
             played.insert(str(current));
@@ -75,7 +99,11 @@ Engine::Engine(QString path, QString legacy, bool off) : dir(path), offline(off)
     saver.setSingleShot(true);
     connect(&saver, &QTimer::timeout, this, &Engine::flush);
     refresh.setSingleShot(true);
-    connect(&refresh, &QTimer::timeout, this, [this] { recommend(false); });
+    connect(&refresh, &QTimer::timeout, this, [this] {
+        if (!wavePending)
+            recommend(false);
+    });
+    connect(this, &Engine::waveStateChanged, this, &Engine::resumeWave, Qt::QueuedConnection);
     if (first) {
         dirty = {"likes", "playlists", "local_tracks", "history", "volume", "settings"};
         flush();
@@ -125,7 +153,7 @@ void Engine::flush() {
     if (dirty.isEmpty())
         return;
     Map all{{"likes", likes}, {"disliked", disliked}, {"playlists", playlists}, {"local_tracks", local},
-            {"history", history}, {"settings", settings},   {"volume", volume}};
+            {"history", history}, {"settings", settings}, {"volume", volume}};
     QSqlQuery q(db);
     bool ok = db.transaction() && q.prepare("INSERT OR REPLACE INTO library VALUES (?,?)");
     for (auto k : std::as_const(dirty)) {
@@ -180,6 +208,17 @@ void Engine::settingsUpdated(QVariant previousPeriod, QVariant previousTaste) {
 void Engine::like(Map t) {
     if (!t.contains("id"))
         return;
+    const auto key = Music::identity(t);
+    if (disliked.removeIf([&](const QVariant &v) {
+            return str(v.toMap()) == str(t) || Music::identity(v.toMap()) == key;
+        })) {
+        change("disliked");
+        SET(wavePending, true);
+        if (Music::identity(hiddenTrack) == key)
+            SET(canUndoHide, false);
+        if (locate(likes, t) >= 0)
+            return;
+    }
     int row = locate(likes, t);
     if (row < 0) {
         t["liked_at"] = QDateTime::currentSecsSinceEpoch();
@@ -197,6 +236,12 @@ void Engine::dislike(Map track) {
         change("disliked");
     }
     const int liked = locate(likes, track);
+    hiddenTrack = track;
+    hiddenRow = locate(wave, track);
+    hiddenRelatedRow = locate(relatedTrends, track);
+    pendingBeforeHide = wavePending;
+    cancelRefresh();
+    hiddenLike = liked >= 0 ? likes.at(liked).toMap() : Map{};
     if (liked >= 0) {
         likes.removeAt(liked);
         emit likesChanged();
@@ -213,13 +258,52 @@ void Engine::dislike(Map track) {
     SET(wave, remove(wave));
     SET(relatedTrends, remove(relatedTrends));
     if (waveQueue) {
-        for (int i = int(queue.size()) - 1; i > index; --i)
-            if (equivalent(queue[i]))
+        int active = index;
+        for (int i = int(queue.size()) - 1; i >= 0; --i)
+            if (i != index && equivalent(queue[i])) {
                 queue.removeAt(i);
+                if (i < index)
+                    --active;
+            }
+        SET(index, active);
+        trail.removeIf(equivalent);
         emit queueChanged();
     }
+    syncHidden();
+    SET(wavePending, true);
+    SET(canUndoHide, true);
     emit notice("Скрыто из рекомендаций");
-    recommend(true);
+    prefetchWave();
+}
+void Engine::undoHide() {
+    if (!canUndoHide)
+        return;
+    SET(canUndoHide, false);
+    const int row = locate(disliked, hiddenTrack);
+    if (row >= 0) {
+        disliked.removeAt(row);
+        change("disliked");
+    }
+    if (!hiddenLike.isEmpty() && locate(likes, hiddenLike) < 0) {
+        likes.prepend(hiddenLike);
+        emit likesChanged();
+        change("likes");
+    }
+    if (hiddenRow >= 0 && locate(wave, hiddenTrack) < 0) {
+        wave.insert(qMin(hiddenRow, int(wave.size())), hiddenTrack);
+        emit waveChanged();
+        if (waveQueue && locate(queue, hiddenTrack) < 0) {
+            queue.insert(qBound(index + 1, hiddenRow, int(queue.size())), hiddenTrack);
+            emit queueChanged();
+        }
+    }
+    if (hiddenRelatedRow >= 0 && locate(relatedTrends, hiddenTrack) < 0) {
+        relatedTrends.insert(qMin(hiddenRelatedRow, int(relatedTrends.size())), hiddenTrack);
+        emit relatedTrendsChanged();
+        syncHidden();
+    }
+    SET(wavePending, pendingBeforeHide);
+    emit notice("Трек снова доступен для рекомендаций");
 }
 void Engine::playlist(QString op, int row, QString name, Map track) {
     name = name.trimmed();
@@ -262,7 +346,29 @@ void Engine::removeLocal(Map t) {
         local.removeAt(i);
         emit localChanged();
         change("local_tracks");
+        cleanCovers();
     }
+}
+void Engine::cleanCovers() {
+    if (importing)
+        return;
+    QSet<QString> used;
+    auto collect = [&](const List &items) {
+        for (const auto &v : items)
+            used.insert(str(v.toMap().value("track", v).toMap(), "artwork"));
+    };
+    collect(local);
+    collect(likes);
+    collect(history);
+    collect(queue);
+    collect(playNext);
+    for (const auto &v : std::as_const(playlists))
+        collect(v.toMap().value("tracks").toList());
+    QDir folder(dir + "/covers");
+    static const QRegularExpression cached("^[a-f0-9]{64}\\.jpg$");
+    for (const auto &name : folder.entryList({"*.jpg"}, QDir::Files | QDir::NoSymLinks))
+        if (cached.match(name).hasMatch() && !used.contains(folder.filePath(name)))
+            folder.remove(name);
 }
 void Engine::record(QString signal) {
     if (current.isEmpty())
@@ -288,7 +394,7 @@ void Engine::record(QString signal) {
     if (history.size() > 240)
         history.resize(240);
     recent.clear();
-    for (auto item : history.mid(0, 12))
+    for (auto item : std::as_const(history))
         recent << item.toMap().value("track", item);
     emit recentChanged();
     change("history");

@@ -11,6 +11,7 @@ using Result = std::function<void(Map, QString)>;
 using Stream = std::function<void(QUrl, QString)>;
 class Playback;
 struct WaveSession;
+struct TrackPage;
 
 class Engine : public QObject {
     Q_OBJECT
@@ -23,6 +24,7 @@ class Engine : public QObject {
     FIELD(List, local)
     FIELD(List, recent)
     FIELD(List, results)
+    FIELD(Map, pageStates)
     FIELD(List, trends)
     FIELD(List, wave)
     FIELD(QString, waveState)
@@ -50,6 +52,11 @@ class Engine : public QObject {
     Q_INVOKABLE void resetGroup(QStringList keys);
     Q_INVOKABLE void pickPixel(QString key);
     FIELD(bool, canRetry)
+    FIELD(QString, retrySource)
+    FIELD(bool, waitingForWave)
+    FIELD(bool, wavePending)
+    FIELD(bool, canUndoHide)
+    FIELD(QString, recoveryInfo)
     FIELD(List, microphones)
     FIELD(List, outputs)
     FIELD(double, signalLevel)
@@ -98,13 +105,17 @@ class Engine : public QObject {
     Q_INVOKABLE QUrl url(QString file);
     Q_INVOKABLE void reveal(QString file);
     Q_INVOKABLE void search(QString query);
-    Q_INVOKABLE void invalidateSearch() { ++searchToken; }
+    Q_INVOKABLE void invalidateSearch();
+    Q_INVOKABLE void loadMore(QString kind);
+    Q_INVOKABLE void playPage(QString kind, int row);
+    Q_INVOKABLE void openOriginal(Map track);
     Q_INVOKABLE void prepare(Map t);
     Q_INVOKABLE void charts(QString genre);
     Q_INVOKABLE void recommend(bool force);
     Q_INVOKABLE void play(List items, int row);
     Q_INVOKABLE void playWave(int row);
     Q_INVOKABLE void dislike(Map track);
+    Q_INVOKABLE void undoHide();
     Q_INVOKABLE void jump(int row);
     Q_INVOKABLE void enqueue(Map track, bool next);
     Q_INVOKABLE void toggle();
@@ -118,6 +129,7 @@ class Engine : public QObject {
 #ifdef SOUNDBORN_TESTS
     friend int verifyRank(Engine &engine);
     bool verifyWaveQueue(const List &items);
+    std::function<void(QString, QUrlQuery, Result)> fixture;
 #endif
     void request(QString route, QUrlQuery params, Result callback, bool retry = true);
     void stream(Map track, Stream callback);
@@ -127,8 +139,14 @@ class Engine : public QObject {
   private:
     QThreadPool waveIO;
     QSet<QString> olderWave;
-    std::shared_ptr<WaveSession> session;
-    QHash<QString,QPair<qint64,List>> relatedCache, similarCache;
+    std::shared_ptr<WaveSession> session, previousSession;
+    QHash<QString,QPair<qint64,Map>> relatedCache;
+    QHash<QString, std::shared_ptr<TrackPage>> pages, pageCache;
+    std::weak_ptr<TrackPage> playingPage;
+    void startPage(QString kind, QString key, bool force = false);
+    void fillPage(QString kind);
+    void pageState(QString kind, QString state, QString error = {});
+    void resetRelated(List rows);
     void fetchWave();
     void showWave(List rows, List related);
     void saveWave();
@@ -138,8 +156,10 @@ class Engine : public QObject {
     void getAsset(QByteArray expected);
     int downloadToken=0, coverToken=0, wallpaperToken=0;
     QPointer<QNetworkReply> downloadReply;
-    int similarToken = 0, fragmentMs = 0;
+    int fragmentMs = 0;
     QString lastMode, lastInput;
+    Map retryTrack;
+    void startRecognition(QString mode, QString input, int seconds, const Map &snapshot);
     QUrl fragmentUrl;
     QString firstFailure;
     qint64 fragmentLength = 0;
@@ -152,14 +172,27 @@ class Engine : public QObject {
     QSet<QString> dirty;
     List history;
     List disliked;
+    Map hiddenTrack, hiddenLike;
+    int hiddenRow = -1, hiddenRelatedRow = -1;
+    bool pendingBeforeHide = false;
+    void filterHidden(List &rows) const;
+    void syncHidden();
+    void cancelRefresh();
+    void cleanCovers();
     QSet<QString> unavailable;
     bool waveQueue = false;
     QSet<QString> played;
+    QList<Map> trail;
+    QMap<int, int> intervals;
+    int covered = 0;
+    void countInterval(int start, int end);
+    void finishQueue();
+    void resumeWave();
     QList<int> unplayedRows() const;
     int shuffledRow(const QList<int> &rows);
     void prefetchWave();
     int autoSkips = 0;
-    void selectTrack(int row);
+    void selectTrack(int row, bool back = false);
     void advance(int direction);
     void finishListening(bool ended);
     void skipUnavailable(QString message);
@@ -172,7 +205,6 @@ class Engine : public QObject {
     void getStream(QString id, QString route, Stream cb);
     QHash<QString, QList<Stream>> resolving;
     QHash<QString, QString> routes;
-    QHash<QString, QPair<qint64, List>> searches;
     QCache<QUrl, QByteArray> manifests{8};
     QSet<QUrl> manifestJobs;
     QUrl playbackUrl;
@@ -192,9 +224,8 @@ class Engine : public QObject {
     QNetworkAccessManager net;
     QList<std::function<void(bool)>> pending;
     QHash<QString, QPair<qint64, QUrl>> streams;
-    QHash<QString, QPair<qint64, List>> genreCache;
     QString client, accessError;
-    int searchToken = 0, genreToken = 0, waveToken = 0, playToken = 0, recToken = 0;
+    int waveToken = 0, playToken = 0, recToken = 0;
     QPointer<QAudioDecoder> decoder;
     QPointer<QMediaPlayer> fragmentPlayer;
     QPointer<QAudioSource> mic;

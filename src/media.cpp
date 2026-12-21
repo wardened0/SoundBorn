@@ -12,7 +12,9 @@ static Map localTrack(QString path, QString covers) {
     Map t{{"id", -hash.left(12).toLongLong(nullptr, 16)}, {"path", path}, {"duration", 0}};
     auto wide = QDir::toNativeSeparators(path).toStdWString();
     TagLib::FileRef ref(wide.c_str(), true, TagLib::AudioProperties::Fast);
-    if (!ref.isNull()) {
+    if (ref.isNull() || !ref.audioProperties() || ref.audioProperties()->lengthInMilliseconds() <= 0)
+        return {};
+    {
         if (auto tag = ref.tag()) {
             t["title"] = text(tag->title());
             t["artist"] = text(tag->artist());
@@ -24,15 +26,19 @@ static Map localTrack(QString path, QString covers) {
         auto pics = ref.complexProperties("PICTURE");
         if (!pics.isEmpty()) {
             auto bytes = pics.front()["data"].toByteVector();
-            auto art = covers + "/" + hash + ".jpg";
-            if (!QFile::exists(art) && bytes.size() < 20000000) {
-                auto image = QImage::fromData(reinterpret_cast<const uchar *>(bytes.data()), bytes.size());
-                if (!image.isNull())
-                    image.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation)
-                        .save(art, "JPEG", 88);
+            if (bytes.size() > 0 && bytes.size() < 20000000) {
+                const auto version = QCryptographicHash::hash(QByteArrayView(bytes.data(), bytes.size()),
+                                                               QCryptographicHash::Sha256).toHex();
+                const auto art = covers + "/" + version + ".jpg";
+                if (!QFile::exists(art)) {
+                    auto image = QImage::fromData(reinterpret_cast<const uchar *>(bytes.data()), bytes.size());
+                    if (!image.isNull())
+                        image.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                            .save(art, "JPEG", 88);
+                }
+                if (QFile::exists(art))
+                    t["artwork"] = art;
             }
-            if (QFile::exists(art))
-                t["artwork"] = art;
         }
     }
     auto name = QFileInfo(path).completeBaseName();
@@ -61,28 +67,51 @@ void Engine::importFiles(List paths) {
     connect(watch, &QFutureWatcher<List>::finished, this, [this, watch] {
         auto rows = watch->result();
         watch->deleteLater();
-        if (!rows.isEmpty()) {
-            local += rows;
+        int added = 0, updated = 0, skipped = 0;
+        QHash<QString, int> existing;
+        for (int i = 0; i < local.size(); ++i)
+            existing.insert(str(local.at(i).toMap()), i);
+        for (const auto &row : std::as_const(rows)) {
+            const auto t = row.toMap();
+            if (t.isEmpty()) {
+                ++skipped;
+                continue;
+            }
+            const int index = existing.value(str(t), -1);
+            if (index >= 0) {
+                if (local.at(index) == row) {
+                    ++skipped;
+                    continue;
+                }
+                local[index] = row;
+                ++updated;
+            } else {
+                local.append(row);
+                ++added;
+            }
+        }
+        if (added || updated) {
             change("local_tracks");
             emit localChanged();
         }
         SET(importing, false);
-        emit notice(QString("Добавлено треков: %1").arg(rows.size()));
+        cleanCovers();
+        emit notice(QString("Добавлено: %1 · Обновлено: %2 · Пропущено: %3").arg(added).arg(updated).arg(skipped));
     });
     QString covers = dir + "/covers";
     QDir().mkpath(covers);
-    QSet<QString> known;
-    for (auto it : std::as_const(local))
-        known.insert(QDir::fromNativeSeparators(str(it.toMap(), "path")).toLower());
-    watch->setFuture(QtConcurrent::run([paths, covers, known]() mutable {
+    watch->setFuture(QtConcurrent::run([paths, covers] {
+        QSet<QString> known;
         List out;
         auto extensions = QString("mp3 m4a mp4 aac flac wav ogg oga opus wma aiff aif ape").split(' ');
         auto add = [&](QFileInfo info) {
-            if (!info.isFile() || !extensions.contains(info.suffix().toLower()))
+            if (!extensions.contains(info.suffix().toLower()))
                 return;
             auto p = info.absoluteFilePath();
-            if (known.contains(p.toLower()))
+            if (!info.isFile() || known.contains(p.toLower())) {
+                out.append(Map{});
                 return;
+            }
             known.insert(p.toLower());
             out.append(localTrack(p, covers));
         };
@@ -133,6 +162,7 @@ void Engine::setupAudio() {
         const int delta = ms - position;
         if (playing && delta > 0 && delta < 1500) {
             listened += delta;
+            countInterval(position, ms);
             if (listened >= 1000 && autoSkips > 0) {
                 autoSkips = 0;
                 unavailable.clear();
@@ -159,18 +189,16 @@ void Engine::setupAudio() {
         autoSkips = 5;
         if (!playNext.isEmpty())
             advance(1);
-        else if (repeat == 2)
-            selectTrack(index);
-        else if (index + 1 < queue.size() || repeat == 1 || (shuffle && queue.size() > 1))
+        else if (repeat == 2) {
+            List active{current};
+            if (waveQueue)
+                filterHidden(active);
+            if (!active.isEmpty())
+                selectTrack(index);
+            else
+                advance(1);
+        } else
             advance(1);
-        else {
-            // Replay from the original beginning after a seek into an HLS playlist.
-            ++sourceId;
-            SET(wantPlay, false);
-            playbackUrl.clear();
-            SET(position, 0);
-            autoSkips = 0;
-        }
     });
     connect(audio, &Playback::failed, this, [this](int id, const QString &msg) {
         if (id == sourceId)
@@ -221,7 +249,8 @@ void Engine::skipUnavailable(QString message) {
         const int count = repeat == 1 || shuffle ? n - 1 : n - index - 1;
         for (int step = 1; step <= count; ++step) {
             const int row = (index + step) % n;
-            if (!unavailable.contains(str(queue[row].toMap())))
+            const auto id = str(queue[row].toMap());
+            if (!unavailable.contains(id) && (!shuffle || repeat == 1 || !played.contains(id)))
                 playable << row;
         }
     }
@@ -244,20 +273,47 @@ void Engine::skipUnavailable(QString message) {
     unavailable.clear();
     emit notice(message.left(120));
 }
+void Engine::countInterval(int start, int end) {
+    auto it = intervals.lowerBound(start);
+    if (it != intervals.begin() && std::prev(it).value() >= start)
+        --it;
+    while (it != intervals.end() && it.key() <= end) {
+        start = qMin(start, it.key());
+        end = qMax(end, it.value());
+        covered -= it.value() - it.key();
+        it = intervals.erase(it);
+    }
+    intervals.insert(start, end);
+    covered += end - start;
+}
 void Engine::finishListening(bool ended) {
     if (listened > 0 && ended && (duration <= 0 ||
-        listened >= (qint64(duration) * 8 / 10 - qMin(250, duration / 10))))
+        covered >= (qint64(duration) * 8 / 10 - qMin(250, duration / 10))))
         record("completed");
     else if (listened > 0 && !started)
         record("skip");
     started = false;
     listened = 0;
+    intervals.clear();
+    covered = 0;
 }
 void Engine::play(List items, int row) {
     if (row < 0 || row >= items.size())
         return;
+    if (items.at(row).toMap().value("unsupported").toBool()) {
+        openOriginal(items.at(row).toMap());
+        return;
+    }
+    playingPage.reset();
+    for (int i = int(items.size()) - 1; i >= 0; --i)
+        if (items.at(i).toMap().value("unsupported").toBool()) {
+            items.removeAt(i);
+            if (i < row)
+                --row;
+        }
     waveQueue = false;
     played.clear();
+    trail.clear();
     SET(playNext, List{});
     queue = items;
     emit queueChanged();
@@ -275,10 +331,26 @@ void Engine::jump(int row) {
     unavailable.clear();
     selectTrack(row);
 }
-void Engine::selectTrack(int row) {
+void Engine::selectTrack(int row, bool back) {
     if (row < 0 || row >= queue.size())
         return;
+    SET(waitingForWave, false);
+    if (shuffle && !back && !played.isEmpty() && str(current) != str(queue.at(row).toMap())) {
+        trail << current;
+        if (trail.size() > queue.size())
+            trail.removeFirst();
+    }
     finishListening(false);
+    if (waveQueue && index >= 0 && row != index && !disliked.isEmpty()) {
+        List active{current};
+        filterHidden(active);
+        if (active.isEmpty()) {
+            queue.removeAt(index);
+            if (index < row)
+                --row;
+            emit queueChanged();
+        }
+    }
     SET(index, row);
     SET(current, queue[row].toMap());
     if (!shuffle)
@@ -347,6 +419,10 @@ void Engine::enqueue(Map t, bool next) {
     emit notice(next ? "Трек будет следующим" : "Добавлено в очередь");
 }
 void Engine::toggle() {
+    if (waitingForWave) {
+        finishQueue();
+        return;
+    }
     if (index < 0 && (!queue.isEmpty() || !playNext.isEmpty())) {
         step(1);
         return;
@@ -369,7 +445,7 @@ void Engine::toggle() {
     }
 }
 void Engine::step(int direction) {
-    if (direction > 0 && duration > 0 && qint64(listened) * 5 >= qint64(duration) * 4)
+    if (direction > 0 && duration > 0 && qint64(covered) * 5 >= qint64(duration) * 4)
         finishListening(true);
     autoSkips = 0;
     unavailable.clear();
@@ -391,7 +467,9 @@ int Engine::shuffledRow(const QList<int> &rows) {
     auto options = unplayedRows();
     options.removeIf([this](int i) { return unavailable.contains(str(queue.at(i).toMap())); });
     if (options.isEmpty()) {
-        played = {str(current)};
+        if (repeat != 1)
+            return -1;
+        played.clear();
         for (int i : rows)
             if (str(queue.at(i).toMap()) != str(current))
                 options << i;
@@ -401,6 +479,29 @@ int Engine::shuffledRow(const QList<int> &rows) {
 void Engine::prefetchWave() {
     if (waveQueue && waveState == "ready" && (shuffle ? unplayedRows().size() : queue.size() - index - 1) <= 2)
         appendWave();
+}
+void Engine::finishQueue() {
+    ++sourceId;
+    ++playToken;
+    seekDelay.stop();
+    seekWatch.stop();
+    pendingSeek = -1;
+    SET(loading, false);
+    SET(playing, false);
+    SET(waitingForWave, false);
+    SET(wantPlay, false);
+    playbackUrl.clear();
+    SET(position, 0);
+    autoSkips = 0;
+    // A manual Next at the last row can arrive while audio is still playing.
+    if (audio)
+        QMetaObject::invokeMethod(audio, &Playback::clear, Qt::QueuedConnection);
+}
+void Engine::resumeWave() {
+    if (waitingForWave && waveQueue && waveState != "loading") {
+        SET(waitingForWave, false);
+        advance(1);
+    }
 }
 void Engine::advance(int direction) {
     if (direction > 0 && !playNext.isEmpty()) {
@@ -417,9 +518,40 @@ void Engine::advance(int direction) {
         seek(0);
         return;
     }
+    if (direction < 0 && shuffle) {
+        while (!trail.isEmpty()) {
+            const int prior = locate(queue, trail.takeLast());
+            if (prior >= 0) {
+                selectTrack(prior, true);
+                return;
+            }
+        }
+        seek(0);
+        return;
+    }
     if (index < 0) {
         selectTrack(direction < 0 ? n - 1 : 0);
         return;
+    }
+    if (direction > 0 && (shuffle ? unplayedRows().isEmpty() : index + 1 >= n)) {
+        if (waveQueue && (waveState == "loading" || waveState == "ready")) {
+            if (playing || loading) {
+                finishListening(false);
+                finishQueue();
+            }
+            SET(waitingForWave, true);
+            SET(wantPlay, true);
+            prefetchWave();
+            return;
+        }
+        List active{current};
+        if (waveQueue && n == 1)
+            filterHidden(active);
+        if (repeat != 1 || active.isEmpty()) {
+            finishListening(false);
+            finishQueue();
+            return;
+        }
     }
     int row = (index + n + direction) % n;
     if (direction > 0 && shuffle && n > 1) {
