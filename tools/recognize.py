@@ -4,7 +4,8 @@ import json
 import re
 import sys
 from urllib.parse import parse_qs, urlparse
-from urllib.request import urlopen
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 
 def resolve(url):
@@ -42,10 +43,65 @@ def search(query):
     return rows
 
 
+def playlist_page(url):
+    with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=12) as response:
+        data = response.read(12_000_001)
+    if len(data) > 12_000_000:
+        raise ValueError("Playlist response too large")
+    return data.decode("utf8")
+
+
+def spotify_playlist(source):
+    match = re.fullmatch(r"/(?:intl-[a-zA-Z-]+/|embed/)?playlist/([A-Za-z0-9]{22})/?", source.path)
+    if not match:
+        raise ValueError("Invalid Spotify playlist")
+    page = playlist_page("https://open.spotify.com/embed/playlist/" + match[1])
+    data = re.search(r'<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
+    if not data:
+        raise ValueError("Spotify playlist unavailable")
+    info = json.loads(data[1])["props"]["pageProps"]["state"]["data"]["entity"]
+    entries = info.get("trackList") or []
+    rows = [dict(id=item["uri"].split(":")[-1], title=item.get("title"), artist=item.get("subtitle"),
+                 duration_ms=item.get("duration")) for item in entries[:1000]
+            if re.fullmatch(r"spotify:track:[A-Za-z0-9]{22}", item.get("uri") or "")]
+    return dict(provider="Spotify", title=info.get("title"), tracks=rows, public_excerpt=True)
+
+
+def yandex_playlist(source):
+    uuid = r"(?:[a-z]{2}\.)?[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"
+    match = re.fullmatch(rf"/(?:users/[\w.-]+/)?playlists/({uuid})/?", source.path)
+    api = "https://api.music.yandex.net"
+    if match:
+        path = "/playlist/" + match[1]
+    else:
+        match = re.fullmatch(r"/(?:users/([a-zA-Z0-9_.-]+)/playlists|iframe/playlist/([a-zA-Z0-9_.-]+))/(\d{1,12})/?", source.path)
+        if not match:
+            raise ValueError("Invalid Yandex Music playlist")
+        path = f"/users/{match[1] or match[2]}/playlists/{match[3]}"
+    data = json.loads(playlist_page(api + path + "?resumeStream=false&richTracks=true"))
+    info = data.get("result", data)
+    entries = info.get("tracks") or []
+    rows = []
+    for entry in entries[:1000]:
+        item = entry.get("track") or entry
+        artist = ", ".join(a["name"] for a in item.get("artists", []) if a.get("name"))
+        if artist and item.get("title") and item.get("id"):
+            title = item["title"]
+            if item.get("version"):
+                title += " (" + item["version"] + ")"
+            rows.append(dict(id=str(item["id"]), title=title, artist=artist, duration_ms=item.get("durationMs")))
+    return dict(provider="Yandex Music", title=info.get("title"), tracks=rows,
+                limited=(info.get("trackCount") or len(entries)) > len(entries[:1000]))
+
+
 def playlist(link):
     source = urlparse(link)
     if source.scheme != "https" or source.username or source.password:
         raise ValueError("Invalid playlist URL")
+    if source.hostname == "open.spotify.com":
+        return spotify_playlist(source)
+    if source.hostname in ("music.yandex.ru", "music.yandex.com", "music.yandex.kz", "music.yandex.by"):
+        return yandex_playlist(source)
     if source.hostname in ("deezer.com", "www.deezer.com"):
         match = re.fullmatch(r"/(?:[a-z]{2}/)?playlist/(\d{1,20})/?", source.path)
         if not match:
@@ -106,6 +162,10 @@ async def identify(wav):
 
 
 def failure(exc):
+    if isinstance(exc, HTTPError):
+        return "region" if exc.code == 451 else "source" if exc.code in (401, 403, 404) else "network"
+    if isinstance(exc, URLError):
+        return "network"
     from aiohttp import ClientError
     from shazamio.exceptions import BadContentType, BadResponseStatus
     from yt_dlp.utils import DownloadError

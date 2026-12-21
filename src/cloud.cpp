@@ -110,6 +110,9 @@ List tracks(Map data) {
               {"likes", raw["likes_count"]},
               {"policy", raw["policy"]},
               {"waveform_url", raw["waveform_url"]}};
+        const auto creditedArtist = str(raw.value("publisher_metadata").toMap(), "artist");
+        if (!creditedArtist.isEmpty())
+            t["credited_artist"] = creditedArtist;
         if (raw.contains("media") && audioRoute(raw).isEmpty())
             t["unsupported"] = true;
         if (existing >= 0)
@@ -299,6 +302,37 @@ void Engine::stream(Map t, Stream cb) {
         for (auto &callback : calls)
             callback(url, error);
     };
+    if (t.value("match_on_play").toBool()) {
+        const auto key = Music::identity(t);
+        const auto query = str(t, "artist") + " " + str(t, "title");
+        request("/search/tracks", {{"q", QUrl::toPercentEncoding(query.left(240))}, {"limit", "30"}},
+                [this, t, key, id, done](Map data, QString error) {
+            if (!error.isEmpty()) {
+                done({}, error);
+                return;
+            }
+            const auto length = t.value("duration").toLongLong();
+            for (const auto &row : tracks(data)) {
+                auto candidate = row.toMap();
+                if (candidate.value("unsupported").toBool() || str(candidate, "policy") != "ALLOW")
+                    continue;
+                if (!str(candidate, "credited_artist").isEmpty())
+                    candidate["artist"] = candidate.value("credited_artist");
+                const auto actual = candidate.value("duration").toLongLong();
+                if (!key.startsWith("pair:") || Music::identity(candidate) != key ||
+                    (length > 0 && (actual <= 0 || qAbs(length - actual) > 4000)))
+                    continue;
+                stream(candidate, [this, id, done](QUrl url, QString error) {
+                    if (error.isEmpty())
+                        streams.insert(id, {QDateTime::currentSecsSinceEpoch() + 450, url});
+                    done(url, error);
+                });
+                return;
+            }
+            done({}, "В SoundCloud нет точного совпадения. Оригинал доступен по ссылке в меню трека.");
+        });
+        return;
+    }
     const auto route = routes.value(id);
     if (route.isEmpty()) {
         getStream(id, {}, done);
@@ -461,12 +495,73 @@ void Engine::playPage(QString kind, int row) {
 
 void Engine::openOriginal(Map track) {
     QUrl u(str(track, "permalink"));
-    if (u.scheme() == "https" && (u.host() == "soundcloud.com" || u.host().endsWith(".soundcloud.com") ||
+    if (u.scheme() == "https" && u.userInfo().isEmpty() && (u.host() == "soundcloud.com" || u.host().endsWith(".soundcloud.com") ||
         u.host() == "youtu.be" || u.host() == "youtube.com" || u.host().endsWith(".youtube.com") ||
-        u.host() == "www.deezer.com"))
+        u.host() == "www.deezer.com" || u.host() == "open.spotify.com" || u.host() == "music.yandex.ru"))
         QDesktopServices::openUrl(u);
     else
         emit notice("Нет ссылки на оригинал");
+}
+
+void Engine::importSoundCloudTracks(Map playlist, List loaded, int offset) {
+    const auto entries = playlist.value("tracks").toList();
+    const int limit = int(qMin(qsizetype(1000), entries.size()));
+    for (; offset < limit; ) {
+        const int end = qMin(offset + 50, limit);
+        const auto batch = entries.mid(offset, end - offset);
+        QStringList missing;
+        QHash<QString, QVariant> byId;
+        for (const auto &item : batch) {
+            const auto raw = item.toMap();
+            const auto id = str(raw);
+            if (!str(raw, "title").isEmpty()) {
+                const auto normalized = tracks(Map{{"collection", List{item}}});
+                if (!normalized.isEmpty())
+                    byId.insert(id, normalized.first());
+            } else if (id.toLongLong() > 0 && !missing.contains(id)) {
+                missing << id;
+            }
+        }
+        auto append = [batch](List &rows, const QHash<QString, QVariant> &tracksById) {
+            for (const auto &item : batch) {
+                const auto track = tracksById.value(str(item.toMap()));
+                if (track.isValid()) {
+                    auto row = track.toMap();
+                    row["provider"] = "SoundCloud";
+                    rows << row;
+                }
+            }
+        };
+        if (missing.isEmpty()) {
+            append(loaded, byId);
+            offset = end;
+            continue;
+        }
+        request("/tracks", {{"ids", missing.join(',')}},
+                [this, playlist, loaded, byId, append, end](Map data, QString error) mutable {
+            if (!error.isEmpty()) {
+                SET(playlistImportError, error);
+                SET(playlistImporting, false);
+                return;
+            }
+            for (const auto &item : tracks(data))
+                byId.insert(str(item.toMap()), item);
+            append(loaded, byId);
+            importSoundCloudTracks(playlist, loaded, end);
+        });
+        return;
+    }
+    QSet<QString> ids;
+    loaded.removeIf([&](const QVariant &item) {
+        const auto id = str(item.toMap());
+        if (ids.contains(id))
+            return true;
+        ids.insert(id);
+        return false;
+    });
+    playlist["provider"] = "SoundCloud";
+    playlist["limited"] = qMax(entries.size(), playlist.value("track_count").toLongLong()) > limit;
+    saveImportedPlaylist(playlist, loaded);
 }
 
 void Engine::fillPage(QString kind) {

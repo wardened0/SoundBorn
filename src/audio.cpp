@@ -532,14 +532,31 @@ void Engine::importPlaylist(QString link) {
     if (playlistImporting)
         return;
     const QUrl url(link.trimmed(), QUrl::StrictMode);
+    const QStringList soundCloud{"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com",
+                                 "on.soundcloud.com", "snd.sc"};
     const QStringList hosts{"youtube.com", "www.youtube.com", "music.youtube.com", "m.youtube.com",
-                            "youtu.be", "deezer.com", "www.deezer.com"};
-    if (url.scheme() != "https" || !url.userInfo().isEmpty() || !hosts.contains(url.host())) {
-        SET(playlistImportError, QString("Нужна ссылка HTTPS на плейлист YouTube, YouTube Music или Deezer"));
+                            "youtu.be", "deezer.com", "www.deezer.com", "open.spotify.com",
+                            "music.yandex.ru", "music.yandex.com", "music.yandex.kz", "music.yandex.by"};
+    const bool native = soundCloud.contains(url.host());
+    if (url.scheme() != "https" || !url.userInfo().isEmpty() || url.port(443) != 443 ||
+        (!native && !hosts.contains(url.host()))) {
+        SET(playlistImportError, QString("Вставьте публичную ссылку HTTPS на плейлист поддерживаемого сервиса"));
         return;
     }
     SET(playlistImportError, QString());
     SET(playlistImporting, true);
+    if (native) {
+        request("/resolve", {{"url", QUrl::toPercentEncoding(url.toString(QUrl::RemoveQuery | QUrl::RemoveFragment))}},
+                [this](Map data, QString error) {
+                    if (error.isEmpty() && str(data, "kind") == "playlist" && str(data, "sharing") != "private") {
+                        importSoundCloudTracks(data, {}, 0);
+                        return;
+                    }
+                    SET(playlistImportError, error.isEmpty() ? QString("Нужна ссылка на публичный плейлист SoundCloud") : error);
+                    SET(playlistImporting, false);
+                });
+        return;
+    }
     auto watcher = new QFutureWatcher<bool>(this);
     connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher, url] {
         const bool valid = watcher->result();
@@ -573,46 +590,66 @@ void Engine::importPlaylist(QString link) {
             const auto response = QJsonDocument::fromJson(process->readAllStandardOutput()).object().toVariantMap();
             process->deleteLater();
             const auto provider = str(response, "provider");
-            const bool youtube = provider == "YouTube";
+            const QHash<QString, QStringList> formats{
+                {"YouTube", {"youtube:", "https://www.youtube.com/watch?v=", "^[a-zA-Z0-9_-]{11}$"}},
+                {"Deezer", {"deezer:", "https://www.deezer.com/track/", "^[0-9]{1,20}$"}},
+                {"Spotify", {"spotify:", "https://open.spotify.com/track/", "^[a-zA-Z0-9]{22}$"}},
+                {"Yandex Music", {"yandex:", "https://music.yandex.ru/track/", "^[0-9]{1,20}$"}}};
             List rows;
             QSet<QString> ids;
-            if (!code && exit == QProcess::NormalExit && (youtube || provider == "Deezer")) {
-                const QRegularExpression idPattern(youtube ? "^[a-zA-Z0-9_-]{11}$" : "^[0-9]{1,20}$");
+            const auto format = formats.value(provider);
+            if (!code && exit == QProcess::NormalExit && !format.isEmpty()) {
+                const QRegularExpression idPattern(format[2]);
                 for (const auto &item : response.value("tracks").toList().mid(0, 1000)) {
                     const auto track = item.toMap();
                     const auto id = str(track);
                     if (!idPattern.match(id).hasMatch() || ids.contains(id) || str(track, "title").trimmed().isEmpty())
                         continue;
                     ids.insert(id);
-                    rows << Map{{"id", (youtube ? "youtube:" : "deezer:") + id}, {"title", str(track, "title")},
+                    const auto artist = str(track, "artist").trimmed();
+                    const int ms = track.value("duration_ms").toInt();
+                    rows << Map{{"id", format[0] + id}, {"title", str(track, "title")},
                                 {"artist", str(track, "artist")}, {"artwork", str(track, "artwork")},
-                                {"duration", qBound(0, track.value("duration").toInt(), 86400) * 1000},
-                                {"permalink", (youtube ? "https://www.youtube.com/watch?v=" : "https://www.deezer.com/track/") + id},
-                                {"provider", provider}, {"unsupported", true}};
+                                {"duration", ms > 0 ? qMin(ms, 86400000) : qBound(0, track.value("duration").toInt(), 86400) * 1000},
+                                {"permalink", format[1] + id}, {"provider", provider},
+                                {"match_on_play", !artist.isEmpty()}, {"unsupported", artist.isEmpty()}};
                 }
             }
             if (rows.isEmpty()) {
-                SET(playlistImportError, str(response, "error") == "network" || exit == QProcess::CrashExit
+                SET(playlistImportError, str(response, "error") == "region"
+                    ? QString("Источник ограничил доступ в текущем регионе (451)")
+                    : str(response, "error") == "network" || exit == QProcess::CrashExit
                     ? QString("Не удалось получить плейлист. Проверьте соединение и повторите.")
                     : QString("Плейлист пуст или недоступен. Проверьте публичную ссылку."));
                 SET(playlistImporting, false);
                 return;
             }
-            auto name = str(response, "title").trimmed().left(160);
-            if (name.isEmpty())
-                name = provider;
-            const int row = int(playlists.size());
-            playlists.append(Map{{"id", QUuid::createUuid().toString(QUuid::Id128)}, {"name", name}, {"tracks", rows}});
-            emit playlistsChanged();
-            change("playlists");
-            SET(playlistImporting, false);
-            emit playlistImported(row);
-            emit notice(response.value("limited").toBool() ? QString("Импортированы доступные треки из первых 1000")
-                                                          : QString("Импортировано треков: %1").arg(rows.size()));
+            saveImportedPlaylist(response, rows);
         });
         process->start(folder + "/Recognizer.exe", {"playlist"});
     });
     watcher->setFuture(QtConcurrent::run(verifyRecognizer));
+}
+
+void Engine::saveImportedPlaylist(Map response, List rows) {
+    if (rows.isEmpty()) {
+        SET(playlistImportError, QString("В плейлисте нет доступных треков"));
+        SET(playlistImporting, false);
+        return;
+    }
+    auto name = str(response, "title").trimmed().left(160);
+    if (name.isEmpty())
+        name = str(response, "provider");
+    const int row = int(playlists.size());
+    playlists.append(Map{{"id", QUuid::createUuid().toString(QUuid::Id128)}, {"name", name}, {"tracks", rows}});
+    emit playlistsChanged();
+    change("playlists");
+    SET(playlistImporting, false);
+    emit playlistImported(row);
+    emit notice(response.value("public_excerpt").toBool()
+                    ? QString("Импортировано из публичной версии Spotify: %1").arg(rows.size())
+                    : response.value("limited").toBool() ? QString("Импортированы доступные треки из первых 1000")
+                                                          : QString("Импортировано треков: %1").arg(rows.size()));
 }
 
 void Engine::runHelper(QString mode, QByteArray payload) {

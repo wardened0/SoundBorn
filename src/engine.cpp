@@ -82,6 +82,22 @@ Engine::Engine(QString path, QString legacy, bool off) : dir(path), offline(off)
             settings[key] = v;
     likes = data["likes"].toList();
     playlists = data["playlists"].toList();
+    for (auto &entry : playlists) {
+        auto playlist = entry.toMap();
+        auto rows = playlist.value("tracks").toList();
+        for (auto &item : rows) {
+            auto track = item.toMap();
+            const auto id = str(track);
+            if (track.contains("match_on_play") || str(track, "artist").trimmed().isEmpty() ||
+                !(id.startsWith("youtube:") || id.startsWith("deezer:")))
+                continue;
+            track["match_on_play"] = true;
+            track["unsupported"] = false;
+            item = track;
+        }
+        playlist["tracks"] = rows;
+        entry = playlist;
+    }
     local = data["local_tracks"].toList();
     history = data["history"].toList();
     disliked = data["disliked"].toList();

@@ -2541,7 +2541,7 @@ ApplicationWindow {
                 font.pixelSize: 20
             }
             Txt {
-                text: "Публичная ссылка на YouTube, YouTube Music или Deezer"
+                text: "Публичная ссылка на SoundCloud, Spotify, Яндекс Музыку, YouTube, YouTube Music или Deezer. Для треков с других площадок плеер ищет совпадение в SoundCloud."
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
                 color: win.muted

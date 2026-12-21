@@ -269,14 +269,40 @@ int main(int argc, char **argv) {
             return 125;
         const auto link = qEnvironmentVariable("SB_PLAYLIST_URL");
         const auto provider = qEnvironmentVariable("SB_PLAYLIST_PROVIDER");
+        const auto playTrack = qEnvironmentVariable("SB_PLAYLIST_PLAY");
+        if (!playTrack.isEmpty()) {
+            QObject::connect(&engine, &Engine::positionChanged, &app, [&] {
+                if (engine.playing && engine.position >= 600) {
+                    qInfo() << "probe playback" << str(engine.current, "title") << engine.position;
+                    app.exit(0);
+                }
+            });
+            QObject::connect(&engine, &Engine::notice, &app, [](const QString &message) { qInfo() << message; });
+        }
         QObject::connect(&engine, &Engine::playlistImported, &app, [&](int row) {
             engine.flush();
             Engine reopened(root, {}, true);
             const auto imported = reopened.playlists.value(row).toMap();
             const auto rows = imported.value("tracks").toList();
             qInfo() << "probe import" << provider << rows.size();
-            app.exit(!reopened.error.isEmpty() || rows.isEmpty() ||
-                     str(rows.first().toMap(), "provider") != provider ? 126 : 0);
+            if (!reopened.error.isEmpty() || rows.isEmpty() || str(rows.first().toMap(), "provider") != provider) {
+                app.exit(126);
+                return;
+            }
+            if (playTrack.isEmpty()) {
+                app.exit(0);
+                return;
+            }
+            for (const auto &item : rows) {
+                const auto track = item.toMap();
+                if ((playTrack == "first" || str(track, "title").contains(playTrack, Qt::CaseInsensitive)) &&
+                    !track.value("unsupported").toBool()) {
+                    engine.play(List{track}, 0);
+                    QTimer::singleShot(30000, &app, [&] { app.exit(129); });
+                    return;
+                }
+            }
+            app.exit(130);
         });
         QObject::connect(&engine, &Engine::playlistImportErrorChanged, &app, [&] {
             if (!engine.playlistImportError.isEmpty()) {

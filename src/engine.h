@@ -208,6 +208,8 @@ class Engine : public QObject {
     void startTrack(int resumeAt = 0);
     void cachePlaylist(QUrl url);
     void getStream(QString id, QString route, Stream cb);
+    void importSoundCloudTracks(Map playlist, List loaded, int offset);
+    void saveImportedPlaylist(Map response, List rows);
     QHash<QString, QList<Stream>> resolving;
     QHash<QString, QString> routes;
     QCache<QUrl, QByteArray> manifests{8};
